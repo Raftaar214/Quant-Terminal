@@ -1,0 +1,29 @@
+# Private: encrypted broker settings and their key, access key, forward test database, results and caches
+runtime/
+
+# Your candle files (only the layout guide is shared)
+data/*
+!data/README.md
+
+# Local tool settings
+.claude/
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Compiled code strategies
+strategies/code/**/*.exe
+strategies/code/**/*.class
+strategies/code/**/*.o
+
+# Editor and system files
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store

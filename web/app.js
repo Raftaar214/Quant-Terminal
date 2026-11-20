@@ -1,0 +1,1007 @@
+"use strict";
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const page = $("#page");
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const icon = (name) => `<svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${ICONS[name]}</svg>`;
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const inr = (v, d = 0) => v === null || v === undefined ? "n/a" : Number(v).toLocaleString("en-IN", { maximumFractionDigits: d, minimumFractionDigits: d });
+const signed = (v) => v === null || v === undefined ? "n/a" : `${v > 0 ? "+" : v < 0 ? "-" : ""}₹${inr(Math.abs(v))}`;
+const tone = (v) => v > 0 ? "gain" : v < 0 ? "loss" : "";
+const pct = (v) => v === null || v === undefined ? "n/a" : `${inr(v, 2)}%`;
+const num = (v, d = 2) => v === null || v === undefined ? "n/a" : inr(v, d);
+
+let timer = null;
+const repeat = (fn, ms) => { clearInterval(timer); timer = setInterval(fn, ms); };
+
+class ApiError extends Error { constructor(status, body) { super(body.detail || `Request failed (${status})`); this.status = status; this.body = body; } }
+async function api(path, options = {}) {
+  const init = { ...options };
+  if (init.body !== undefined) { init.headers = { "Content-Type": "application/json" }; init.body = JSON.stringify(init.body); }
+  const response = await fetch(path, init);
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const detail = Array.isArray(body.detail) ? body.detail.map((d) => d.msg).join(", ") : body.detail;
+    throw new ApiError(response.status, { ...body, detail });
+  }
+  return body;
+}
+function toast(text, bad = false) {
+  const item = document.createElement("div");
+  item.textContent = text; if (bad) item.className = "bad";
+  $("#toast").append(item); setTimeout(() => item.remove(), bad ? 7000 : 3500);
+}
+const fail = (error) => toast(error.message || String(error), true);
+
+function dataNotFound(missing) {
+  return `<div class="notice stop" role="alert"><strong>Data not found</strong>The backtest stopped because these files are missing:<ul>${(missing || []).map((m) => `<li>${esc(m)}</li>`).join("")}</ul>
+  <p class="small" style="margin:8px 0 0">Add them to the project's data folder, then run the backtest again. <a href="#data">See the file layout</a></p></div>`;
+}
+
+/* Charts */
+function lineChart(el, rows, { value, area = false, color = "var(--gain)", height = 240, label = "" }) {
+  if (!rows.length) { el.innerHTML = `<p class="muted">No values to chart.</p>`; return; }
+  const W = 1000, H = height, L = 78, R = 12, T = 12, B = 26;
+  const values = rows.map(value), low = Math.min(0, ...values), high = Math.max(0, ...values), span = high - low || 1;
+  const x = (i) => L + (rows.length === 1 ? 0 : i * (W - L - R) / (rows.length - 1)), y = (v) => T + (high - v) * (H - T - B) / span;
+  const line = values.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join("");
+  const ticks = [high, (high + low) / 2, low], every = Math.max(1, Math.floor(rows.length / 6));
+  const dates = rows.map((r, i) => i % every === 0 ? `<text x="${x(i)}" y="${H - 7}" font-size="13" fill="var(--muted)" text-anchor="middle">${esc(String(r.date).slice(2, 7))}</text>` : "").join("");
+  el.innerHTML = `<div class="chart"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}">
+    ${ticks.map((t) => `<line x1="${L}" x2="${W - R}" y1="${y(t)}" y2="${y(t)}" stroke="var(--line)"/><text x="${L - 8}" y="${y(t) + 4}" font-size="13" text-anchor="end" fill="var(--muted)">${inr(t)}</text>`).join("")}
+    <line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--muted)"/>
+    ${area ? `<path d="${line}L${x(rows.length - 1)} ${y(0)}L${x(0)} ${y(0)}Z" fill="${color}" opacity=".25"/>` : ""}
+    <path d="${line}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/>${dates}
+    <line class="cross" y1="${T}" y2="${H - B}" stroke="var(--saffron)" stroke-width="2" visibility="hidden"/></svg><div class="tip"></div></div>`;
+  const box = $(".chart", el), svg = $("svg", el), cross = $(".cross", el), tip = $(".tip", el);
+  box.addEventListener("pointermove", (event) => {
+    const rect = svg.getBoundingClientRect(), at = (event.clientX - rect.left) * W / rect.width;
+    const i = Math.max(0, Math.min(rows.length - 1, Math.round((at - L) * (rows.length - 1) / (W - L - R))));
+    cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
+    tip.style.display = "block"; tip.textContent = `${rows[i].date}: ${signed(values[i])}`;
+    tip.style.left = `${Math.min(rect.width - 170, Math.max(0, x(i) * rect.width / W + 8))}px`;
+  });
+  box.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; });
+}
+function barChart(el, rows, label) {
+  if (!rows.length) { el.innerHTML = `<p class="muted">No values to chart.</p>`; return; }
+  const W = 1000, H = 200, L = 78, R = 10, T = 10, B = 26, vals = rows.map((r) => r.pnl), low = Math.min(0, ...vals), high = Math.max(0, ...vals), span = high - low || 1;
+  const band = (W - L - R) / rows.length, y = (v) => T + (high - v) * (H - T - B) / span, every = Math.max(1, Math.ceil(rows.length / 12));
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}" style="display:block;width:100%;height:auto">
+    <text x="${L - 8}" y="${y(high) + 4}" font-size="13" text-anchor="end" fill="var(--muted)">${inr(high)}</text><text x="${L - 8}" y="${y(low) + 4}" font-size="13" text-anchor="end" fill="var(--muted)">${inr(low)}</text>
+    <line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--muted)"/>
+    ${rows.map((r, i) => `<rect x="${L + i * band + 1}" width="${Math.max(band - 2, 1)}" y="${Math.min(y(r.pnl), y(0))}" height="${Math.max(Math.abs(y(r.pnl) - y(0)), 1)}" fill="${r.pnl >= 0 ? "var(--gain)" : "var(--loss)"}"><title>${esc(r.period)}: ${signed(r.pnl)}</title></rect>${i % every === 0 ? `<text x="${L + i * band + band / 2}" y="${H - 7}" font-size="13" text-anchor="middle" fill="var(--muted)">${esc(r.period.slice(2))}</text>` : ""}`).join("")}</svg>`;
+}
+function curves(daily, key = "pnl") {
+  let total = 0, peak = 0;
+  return daily.map((d) => { total += d[key]; peak = Math.max(peak, total); return { date: d.date, equity: total, drawdown: total - peak }; });
+}
+
+/* Data page */
+async function showData() {
+  const catalog = await api("/api/data/catalog");
+  const status = { ok: ["Ready", "good"], warning: ["Ready with warnings", "warn"], error: ["Has errors", "bad"], not_prepared: ["Files found, not checked", "warn"], not_found: ["Data not found", "bad"] };
+  page.innerHTML = `<h1>Data</h1><p class="lede">Backtests read only the candle files in your data folder.</p>
+  ${catalog.any_data ? "" : `<div class="notice stop" role="alert"><strong>Data not found</strong>No candle files are in <code>${esc(catalog.data_dir)}</code> yet. Backtests stay stopped until you add them.</div>`}
+  ${catalog.unassigned_files.length ? `<div class="notice warn"><strong>Files without a symbol</strong>Put NIFTY or SENSEX in the folder or file name: ${catalog.unassigned_files.slice(0, 6).map(esc).join(", ")}</div>` : ""}
+  <section class="panel"><h2>Candle files</h2><div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Status</th><th class="num">Option files</th><th class="num">Spot files</th><th class="num">Futures files</th><th class="num">Option bars</th><th class="num">Expiries</th><th>Dates</th><th></th></tr></thead>
+  <tbody>${catalog.symbols.map((s) => `<tr><td><b>${esc(s.symbol)}</b></td><td><span class="tag ${status[s.status][1]}">${status[s.status][0]}</span></td><td class="num">${s.option_files}</td><td class="num">${s.spot_files}</td><td class="num">${s.future_files}</td><td class="num">${s.option_rows ? inr(s.option_rows) : ""}</td><td class="num">${s.expiries ?? ""}</td><td>${s.first_day ? `${esc(s.first_day)} to ${esc(s.last_day)}` : ""}</td>
+  <td>${s.option_files && s.spot_files ? `<button data-prepare="${esc(s.symbol)}">${icon("refresh-cw")}Check files</button>` : ""}</td></tr>
+  ${(s.issues || []).map((i) => `<tr><td></td><td colspan="8" class="small"><span class="tag ${i.level === "error" ? "bad" : "warn"}">${i.level === "error" ? "Error" : "Warning"}</span> ${esc(i.message)} ${i.count ? `(${inr(i.count)})` : ""}</td></tr>`).join("")}`).join("")}</tbody></table></div></section>
+  <section class="panel"><h2>Where to put your files</h2><p>CSV or Parquet, 1-minute candles. Include the symbol in the folder name.</p>
+  <div class="table-wrap"><table><thead><tr><th>Folder</th><th>Required columns</th></tr></thead><tbody>
+  <tr><td><code>data/options/NIFTY/</code><br><code>data/options/SENSEX/</code></td><td>timestamp, expiry, strike, option type (CE or PE), open, high, low, close. Delta, volume and OI are optional.</td></tr>
+  <tr><td><code>data/spot/NIFTY/</code><br><code>data/spot/SENSEX/</code></td><td>timestamp and close. Open, high and low are optional.</td></tr>
+  <tr><td><code>data/futures/NIFTY/</code><br><code>data/futures/SENSEX/</code></td><td>Only for ORB on futures: timestamp, open, high, low, close.</td></tr></tbody></table></div></section>`;
+  $$("[data-prepare]").forEach((button) => button.addEventListener("click", async () => {
+    button.disabled = true; button.textContent = "Checking files";
+    try { await api(`/api/data/prepare/${button.dataset.prepare}`, { method: "POST" }); toast("Files checked"); } catch (error) { fail(error); }
+    showData();
+  }));
+}
+
+/* Backtest form */
+const RULES = { delta: ["Delta", "delta"], atm_offset: ["Strikes from ATM", "n"], atm_points: ["Points from ATM", "points"], premium: ["Premium", "premium"], pct_straddle: ["% of straddle", "pct"] };
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+const form = { draft: null, id: null, rates: null, symbols: [], list: [], codeFiles: [], pendingCode: null, savedSnapshot: "", from: "2024-01-01", to: new Date().toISOString().slice(0, 10), checkTimer: null };
+const groups = () => [form.draft, ...(form.draft.structures || [])];
+const starterLegs = () => ({ preset: "custom", list: ["CE", "PE"].map((type) => ({ action: "SELL", type, lots: 1, strike: { rule: "delta", delta: 20, tolerance: 5 } })) });
+const starterSchedule = () => [{ start: "09:20", end: "09:20", every_min: 1 }];
+const ORB_DEFAULTS = { range_start: "09:15", range_minutes: 15, timeframe: 1, direction: "both", instrument: "short_option", strike: { rule: "delta", delta: 30, tolerance: 5 }, lots: 1, buffer: 0, last_entry: "14:30", exit_time: "15:15", max_trades_per_day: 1, reverse_on_opposite: false, reset_inside: false, signal_stop: "none", stop_trigger: "close", premium_stop_x: null, target_mode: "none", target_value: null, option_trail_pct: null, range_min: null, range_max: null, dte_min: null, dte_max: null };
+function getPath(path) { return path.split(".").reduce((o, k) => o?.[k], form.draft); }
+function setPath(path, value) { const keys = path.split("."), last = keys.pop(); let o = form.draft; for (const k of keys) { o[k] ??= {}; o = o[k]; } o[last] = value; }
+const input = (label, path, type = "number", extra = "") => `<label class="field">${esc(label)}<input data-path="${path}" type="${type}" value="${esc(getPath(path) ?? "")}" ${type === "number" ? 'step="any"' : ""} ${extra}></label>`;
+const select = (label, attr, value, options) => `<label class="field">${esc(label)}<select ${attr}>${options.map(([v, t]) => `<option value="${esc(v)}" ${String(v) === String(value) ? "selected" : ""}>${esc(t)}</option>`).join("")}</select></label>`;
+const pick = (label, path, options, fallback) => select(label, `data-choice="${path}"`, getPath(path) ?? fallback, options);
+const tick = (label, path) => `<label class="check"><input type="checkbox" data-flag="${path}" ${getPath(path) ? "checked" : ""}>${esc(label)}</label>`;
+const NEW_STRATEGY = "new";
+const blankStrategy = () => ({
+  name: "", underlying: "NIFTY", data_source: "nifty", extra_symbols: [], capital: null, lots_per_entry: 1, multi_symbol: "portfolio", risk_free_pct: 6,
+  expiry: { which: "current_week" }, entry_days: { dte: [] }, schedule: starterSchedule(),
+  legs: { preset: "custom", list: [{ action: "SELL", type: "CE", lots: 1, strike: { rule: "atm_offset", n: 0, tolerance: 5 } }] },
+  stop: { mode: "none" }, target: { mode: "none" }, delta_exit: { mode: "none" }, exit: { hold: "to_expiry" }, daily_limit: {}, entry_filter: {},
+  fill_buffer_min: 5, costs: { slippage_pct: 0, slippage_min_points: 0, brokerage_per_order: 0 },
+});
+function applyNewSymbols(changed) {
+  const chosen = form.symbols.filter((s) => s.on).map((s) => s.symbol);
+  if (!chosen.length) { changed.checked = true; form.symbols.find((s) => s.symbol === changed.dataset.symbol).on = true; return; }
+  form.draft.underlying = chosen[0];
+  form.draft.data_source = chosen[0].toLowerCase();
+  form.draft.extra_symbols = chosen.slice(1).map((symbol) => ({ data_source: symbol.toLowerCase() }));
+  checkDraft();
+}
+const strategyType = () => form.draft.orb ? "orb" : form.draft.premium_trigger ? "premium" : form.draft.code ? "code" : "schedule";
+
+function setStrategyType(type) {
+  const d = form.draft;
+  delete d.orb; delete d.premium_trigger; delete d.code;
+  if (type === "orb") d.orb = clone(ORB_DEFAULTS);
+  if (type === "premium") d.premium_trigger = { rise_from_low_pct: 5, first_sale: true, max_sales: 10, day_stop_mode: "none", day_stop_value: null, day_target_pct: null };
+  if (type === "code") d.code = { file: form.pendingCode || form.codeFiles[0]?.file || "", params: {} };
+  if (type === "schedule" || type === "premium") { d.schedule ??= starterSchedule(); d.legs = d.legs?.list ? d.legs : starterLegs(); }
+  if (type === "premium") delete d.structures;
+  if (["orb", "code"].includes(type)) d.capital ??= 500000;
+}
+function groupHtml(group, g) {
+  const times = group.schedule.map((w, i) => `<tr><td><input aria-label="Start" type="time" data-window="${g}.${i}.start" value="${esc(w.start)}"></td><td><input aria-label="End" type="time" data-window="${g}.${i}.end" value="${esc(w.end)}"></td><td><input aria-label="Every minutes" type="number" min="1" data-window="${g}.${i}.every_min" value="${esc(w.every_min ?? 1)}"></td><td><button type="button" data-remove-window="${g}.${i}" ${group.schedule.length < 2 ? "disabled" : ""}>${icon("x")}Remove</button></td></tr>`).join("");
+  const legs = group.legs.list.map((leg, i) => {
+    const rule = RULES[leg.strike.rule] ? leg.strike.rule : "delta", key = RULES[rule][1];
+    return `<tr><td><select aria-label="Action" data-leg="${g}.${i}.action">${["SELL", "BUY"].map((v) => `<option ${leg.action === v ? "selected" : ""}>${v}</option>`).join("")}</select></td>
+    <td><select aria-label="Option type" data-leg="${g}.${i}.type">${["CE", "PE"].map((v) => `<option ${leg.type === v ? "selected" : ""}>${v}</option>`).join("")}</select></td>
+    <td><input aria-label="Lots" type="number" min="0" step="any" data-leg="${g}.${i}.lots" value="${esc(leg.lots)}"></td>
+    <td><select aria-label="Strike rule" data-rule="${g}.${i}">${Object.entries(RULES).map(([v, r]) => `<option value="${v}" ${rule === v ? "selected" : ""}>${r[0]}</option>`).join("")}</select></td>
+    <td><input aria-label="Strike value" type="number" step="any" data-strike="${g}.${i}.${key}" value="${esc(leg.strike[key] ?? 0)}"></td>
+    <td><input aria-label="Delta tolerance" type="number" step="any" data-strike="${g}.${i}.tolerance" value="${esc(leg.strike.tolerance ?? "")}" ${rule === "delta" ? "" : "disabled"}></td>
+    <td><input aria-label="Minimum premium" type="number" step="any" data-strike="${g}.${i}.min_premium" value="${esc(leg.strike.min_premium ?? 0)}" ${rule === "pct_straddle" ? "" : "disabled"}></td>
+    <td><button type="button" data-remove-leg="${g}.${i}" aria-label="Remove leg ${i + 1}" ${group.legs.list.length < 2 ? "disabled" : ""}>${icon("x")}Remove</button></td></tr>`;
+  }).join("");
+  return `<div class="stack" style="margin-bottom:18px"><div class="row between"><h3>${g === 0 ? "Main entry" : `Structure ${g}`}</h3>${g ? `<button type="button" data-remove-group="${g}">${icon("x")}Remove structure</button>` : ""}</div>
+  <div class="table-wrap"><table class="legs-table"><thead><tr><th>Start</th><th>End</th><th>Every (min)</th><th></th></tr></thead><tbody>${times}</tbody></table></div>
+  <div class="table-wrap"><table class="legs-table"><thead><tr><th>Action</th><th>Type</th><th>Lots</th><th>Strike rule</th><th>Value</th><th>Delta tolerance</th><th>Min premium</th><th></th></tr></thead><tbody>${legs}</tbody></table></div>
+  <div class="row"><button type="button" data-add-window="${g}">${icon("plus")}Add time window</button><button type="button" data-add-leg="${g}">${icon("plus")}Add leg</button></div></div>`;
+}
+function exitMode() { const e = form.draft.exit || {}; return e.intraday_at ? "intraday" : e.hold_days ? "hold_days" : "to_expiry"; }
+function entriesHtml(type) {
+  if (type === "schedule") return `<section class="panel"><h2>Entries and legs</h2>${groups().map((g, i) => groupHtml(g, i)).join("")}<button type="button" id="add-group">${icon("plus")}Add entry structure</button></section>`;
+  if (type === "premium") return `<section class="panel"><h2>Premium trigger</h2><div class="grid">${input("Rise from low (%)", "premium_trigger.rise_from_low_pct")}${input("Maximum sales a day", "premium_trigger.max_sales")}
+    ${pick("Day stop", "premium_trigger.day_stop_mode", [["none", "None"], ["pct", "Percent of premium"]], "none")}${getPath("premium_trigger.day_stop_mode") === "pct" ? input("Day stop (%)", "premium_trigger.day_stop_value") : ""}${input("Day target (%)", "premium_trigger.day_target_pct")}</div>
+    <div class="row" style="margin:12px 0">${tick("Sell at the first scheduled time", "premium_trigger.first_sale")}</div>${groupHtml(form.draft, 0)}</section>`;
+  if (type === "orb") return `<section class="panel"><h2>Opening range breakout</h2><div class="grid">
+    ${input("Range start", "orb.range_start", "time")}${input("Range minutes", "orb.range_minutes")}${input("Signal timeframe (min)", "orb.timeframe")}${pick("Direction", "orb.direction", [["both", "Both"], ["long", "Upside only"], ["short", "Downside only"]])}
+    ${pick("Trade", "orb.instrument", [["short_option", "Sell option"], ["long_option", "Buy option"], ["future", "Future"]])}${getPath("orb.instrument") === "future" ? "" : input("Option delta", "orb.strike.delta")}${input("Lots", "orb.lots")}${input("Breakout buffer (points)", "orb.buffer")}
+    ${input("Minimum range (points)", "orb.range_min")}${input("Maximum range (points)", "orb.range_max")}${input("Last entry", "orb.last_entry", "time")}${input("Exit time", "orb.exit_time", "time")}${input("Trades a day", "orb.max_trades_per_day")}
+    ${pick("Signal stop", "orb.signal_stop", [["none", "None"], ["range_other_side", "Other side of range"]])}${pick("Stop trigger", "orb.stop_trigger", [["close", "Minute close"], ["touch", "Touch"]])}${input("Premium stop (x entry)", "orb.premium_stop_x")}
+    ${pick("Target", "orb.target_mode", [["none", "None"], ["premium_multiple", "Premium multiple"]])}${getPath("orb.target_mode") === "premium_multiple" ? input("Target multiple", "orb.target_value") : ""}${input("Option trail (%)", "orb.option_trail_pct")}${input("Minimum DTE", "orb.dte_min")}${input("Maximum DTE", "orb.dte_max")}</div>
+    <div class="row" style="margin-top:12px">${tick("Reverse on opposite breakout", "orb.reverse_on_opposite")}${tick("Price must return inside the range before re-entry", "orb.reset_inside")}</div></section>`;
+  const params = Object.entries(form.draft.code.params || {});
+  return `<section class="panel"><h2>Code strategy</h2>${form.codeFiles.length ? `<div class="grid">${select("Code file", 'id="code-file"', form.draft.code.file, form.codeFiles.map((f) => [f.file, f.file]))}</div>` : `<div class="notice warn"><strong>No code files yet</strong><a href="#code">Write or upload a code file</a> first.</div>`}
+    <h3 style="margin-top:16px">Custom parameters</h3><p class="small muted">Add any name and value. Your code receives each one at the start of the run.</p>
+    <div class="table-wrap"><table class="legs-table"><thead><tr><th>Name</th><th>Value</th><th></th></tr></thead><tbody>${params.map(([k, v], i) => `<tr><td><input aria-label="Parameter name" data-param-name="${i}" value="${esc(k)}"></td><td><input aria-label="Parameter value" data-param-value="${i}" value="${esc(v)}"></td><td><button type="button" data-param-remove="${i}">${icon("x")}Remove</button></td></tr>`).join("")}</tbody></table></div>
+    <button type="button" id="param-add" style="margin-top:8px">${icon("plus")}Add parameter</button></section>`;
+}
+function renderForm() {
+  const d = form.draft, type = strategyType(), stop = d.stop?.mode || "none", target = d.target?.mode || "none", mode = exitMode(), deltaMode = d.delta_exit?.mode || "none";
+  const list = [[NEW_STRATEGY, "New strategy (manual)"], ...form.list.filter((s) => s.supported).map((s) => [s.id, `${s.name} (${s.id.split(":")[1]})`])];
+  const rates = form.rates, days = d.entry_days || {};
+  $("#form-body").innerHTML = `
+  <section class="panel"><h2>Strategy and dates</h2><div class="grid">
+    <div style="grid-column:span 2">${select("Start from", 'id="strategy-pick"', form.id, list)}</div>
+    ${select("Strategy type", 'id="strategy-type"', type, [["schedule", "Scheduled entries"], ["orb", "Opening range breakout"], ["premium", "Premium trigger"], ["code", "My code"]])}
+    <label class="field">From<input id="date-from" type="date" value="${form.from}"></label><label class="field">To<input id="date-to" type="date" value="${form.to}"></label>
+    ${input("Strategy name", "name", "text")}${input("Capital (₹, blank uses margin)", "capital")}${input("Lots per entry", "lots_per_entry")}
+    ${pick("Expiry", "expiry.which", [["current_week", "Current week"], ["next_week", "Next week"], ["current_month", "Current month"]], "current_week")}
+    <label class="field">Entry DTE (comma list, blank for all)<input id="entry-dte" value="${esc((days.dte || []).join(","))}"></label>
+    ${input("Calendar days before expiry", "entry_days.calendar_days_before_expiry")}
+    ${pick("Multiple symbols", "multi_symbol", [["portfolio", "One portfolio"], ["separate", "Separate"]], "portfolio")}</div>
+    <div class="row" style="margin-top:12px"><span class="muted small">Instruments:</span>${form.symbols.map((s) => `<label class="check"><input type="checkbox" data-symbol="${s.symbol}" ${s.on ? "checked" : ""}>${esc(form.labels[s.symbol] || s.symbol)}</label>`).join("")}</div><div class="row" style="margin-top:8px"><span class="muted small">Entry days:</span>${WEEKDAYS.map((w, i) => `<label class="check"><input type="checkbox" data-weekday="${i}" ${(days.weekdays || []).includes(i) ? "checked" : ""}>${w}</label>`).join("")}</div></section>
+  ${entriesHtml(type)}
+  <section class="panel"><h2>Exits and risk</h2><div class="grid">
+    ${pick("Stop loss", "stop.mode", [["none", "None"], ["per_leg", "Per leg multiple"], ["combined", "Combined premium multiple"], ["points", "Rupee loss"], ["credit_pct", "Share of credit"]], "none")}
+    ${["per_leg", "combined"].includes(stop) ? input("Stop multiple", "stop.multiplier") : stop === "points" ? input("Stop loss (₹)", "stop.amount") : stop === "credit_pct" ? input("Stop share of credit", "stop.pct") : ""}
+    ${stop === "per_leg" ? input("Move stop after decay (%)", "stop.move_after_decay_pct") + input("Move stop to (% of entry)", "stop.move_to_pct") : ""}
+    ${pick("Target", "target.mode", [["none", "None"], ["combined_decay", "Premium decays to"], ["credit_pct", "Share of credit"]], "none")}
+    ${target === "combined_decay" ? input("Decay to (0 to 1)", "target.k") : target === "credit_pct" ? input("Target share of credit", "target.pct") : ""}
+    ${pick("Delta exit", "delta_exit.mode", [["none", "None"], ["level", "Delta reaches level"], ["multiple", "Multiple of entry delta"]], "none")}
+    ${deltaMode === "level" ? input("Delta level", "delta_exit.level") : deltaMode === "multiple" ? input("Delta multiple", "delta_exit.multiple") : ""}
+    ${type === "orb" ? "" : select("Exit", 'id="exit-mode"', mode, [["to_expiry", "Hold to expiry"], ["intraday", "Exit at a set time"], ["hold_days", "Hold for days"]])}
+    ${type === "orb" ? "" : mode === "intraday" ? input("Exit time", "exit.intraday_at", "time") : mode === "hold_days" ? input("Hold days", "exit.hold_days") + input("Exit time", "exit.at", "time") : input("Settle at (blank = market close)", "exit.settle_at", "time")}
+    ${input("Daily loss limit (%)", "daily_limit.max_loss_pct")}${input("Fill wait (minutes)", "fill_buffer_min")}${input("Minimum ATM IV (%)", "entry_filter.atm_iv_min")}${input("Maximum ATM IV (%)", "entry_filter.atm_iv_max")}</div></section>
+  <section class="panel"><h2>Margin</h2><p class="small muted">Used when Capital is blank.</p><div class="grid">${input("Margin per quantity (₹)", "margin_per_qty")}${input("Margin per lot (₹)", "margin_per_lot")}
+    <label class="field">Margin per structure (₹, comma list)<input id="margin-structure" value="${esc((d.margin_per_structure || []).join(","))}"></label>${input("Risk free rate (%)", "risk_free_pct")}</div></section>
+  <section class="panel"><h2>Slippage and costs</h2><div class="grid">${input("Slippage (%)", "costs.slippage_pct")}${input("Minimum slippage (points)", "costs.slippage_min_points")}${input("Brokerage per order (₹)", "costs.brokerage_per_order")}</div>
+    <div class="table-wrap" style="margin-top:12px"><table class="legs-table"><thead><tr><th>Cost on traded value</th><th>Buy %</th><th>Sell %</th></tr></thead><tbody>
+    ${[["options", "Options"], ["futures", "Futures"], ["equity_delivery", "Equity delivery"]].map(([k, t]) => `<tr><td>${t}</td><td>${esc(rates[k].buy)}</td><td>${esc(rates[k].sell)}</td></tr>`).join("")}</tbody></table></div>
+    <p class="small muted" style="margin-top:8px">Legs settled at expiry pay no exit cost. <a href="#settings">Change costs in Settings</a></p></section>`;
+  bindForm(); checkDraft();
+}
+function bindForm() {
+  $("#strategy-pick").addEventListener("change", (e) => loadStrategy(e.target.value));
+  $("#strategy-type").addEventListener("change", (e) => { setStrategyType(e.target.value); renderForm(); });
+  $("#date-from").addEventListener("change", (e) => { form.from = e.target.value; });
+  $("#date-to").addEventListener("change", (e) => { form.to = e.target.value; });
+  const asNumber = (el) => el.value === "" ? null : Number(el.value);
+  const numbers = (text) => text.split(",").map((x) => x.trim()).filter(Boolean).map(Number);
+  $("#entry-dte").addEventListener("input", (e) => { setPath("entry_days.dte", numbers(e.target.value)); checkDraft(); });
+  $("#margin-structure").addEventListener("input", (e) => { form.draft.margin_per_structure = numbers(e.target.value); if (!form.draft.margin_per_structure.length) form.draft.margin_per_structure = null; checkDraft(); });
+  $$("[data-path]").forEach((el) => el.addEventListener("input", () => { setPath(el.dataset.path, el.type === "number" ? asNumber(el) : (el.value || null)); checkDraft(); }));
+  $$("[data-choice]").forEach((el) => el.addEventListener("change", () => { setPath(el.dataset.choice, el.value); renderForm(); }));
+  $$("[data-flag]").forEach((el) => el.addEventListener("change", () => { setPath(el.dataset.flag, el.checked); checkDraft(); }));
+  $$("[data-weekday]").forEach((el) => el.addEventListener("change", () => { setPath("entry_days.weekdays", $$("[data-weekday]").filter((x) => x.checked).map((x) => Number(x.dataset.weekday))); checkDraft(); }));
+  $$("[data-symbol]").forEach((el) => el.addEventListener("change", () => { form.symbols.find((s) => s.symbol === el.dataset.symbol).on = el.checked; if (form.id === NEW_STRATEGY) applyNewSymbols(el); }));
+  $("#exit-mode")?.addEventListener("change", (e) => { form.draft.exit = e.target.value === "intraday" ? { intraday_at: "15:30" } : e.target.value === "hold_days" ? { hold_days: 1, at: "15:30" } : { hold: "to_expiry" }; renderForm(); });
+  $$("[data-window]").forEach((el) => el.addEventListener("input", () => { const [g, i, k] = el.dataset.window.split("."); groups()[g].schedule[i][k] = k === "every_min" ? Number(el.value) : el.value; checkDraft(); }));
+  $$("[data-add-window]").forEach((el) => el.addEventListener("click", () => { groups()[el.dataset.addWindow].schedule.push(starterSchedule()[0]); renderForm(); }));
+  $$("[data-remove-window]").forEach((el) => el.addEventListener("click", () => { const [g, i] = el.dataset.removeWindow.split("."); groups()[g].schedule.splice(i, 1); renderForm(); }));
+  $$("[data-leg]").forEach((el) => el.addEventListener("input", () => { const [g, i, k] = el.dataset.leg.split("."); groups()[g].legs.list[i][k] = k === "lots" ? Number(el.value) : el.value; checkDraft(); }));
+  $$("[data-strike]").forEach((el) => el.addEventListener("input", () => { const [g, i, k] = el.dataset.strike.split("."); groups()[g].legs.list[i].strike[k] = el.value === "" ? null : Number(el.value); checkDraft(); }));
+  $$("[data-rule]").forEach((el) => el.addEventListener("change", () => { const [g, i] = el.dataset.rule.split("."), key = RULES[el.value][1]; groups()[g].legs.list[i].strike = { rule: el.value, [key]: el.value === "delta" ? 10 : el.value === "premium" ? 20 : el.value === "pct_straddle" ? 10 : 0, tolerance: 5 }; renderForm(); }));
+  $$("[data-add-leg]").forEach((el) => el.addEventListener("click", () => { groups()[el.dataset.addLeg].legs.list.push({ action: "BUY", type: "CE", lots: 1, strike: { rule: "atm_points", points: 200 } }); renderForm(); }));
+  $$("[data-remove-leg]").forEach((el) => el.addEventListener("click", () => { const [g, i] = el.dataset.removeLeg.split("."); groups()[g].legs.list.splice(i, 1); renderForm(); }));
+  $("#add-group")?.addEventListener("click", () => { (form.draft.structures ??= []).push({ schedule: starterSchedule(), legs: starterLegs() }); renderForm(); });
+  $$("[data-remove-group]").forEach((el) => el.addEventListener("click", () => { form.draft.structures.splice(Number(el.dataset.removeGroup) - 1, 1); renderForm(); }));
+  $("#code-file")?.addEventListener("change", (e) => { form.draft.code.file = e.target.value; checkDraft(); });
+  const params = () => Object.entries(form.draft.code.params || {});
+  const writeParams = (rows) => { form.draft.code.params = Object.fromEntries(rows); };
+  $("#param-add")?.addEventListener("click", () => { const rows = params(); rows.push([`param_${rows.length + 1}`, "1"]); writeParams(rows); renderForm(); });
+  $$("[data-param-remove]").forEach((el) => el.addEventListener("click", () => { const rows = params(); rows.splice(Number(el.dataset.paramRemove), 1); writeParams(rows); renderForm(); }));
+  $$("[data-param-name]").forEach((el) => el.addEventListener("change", () => { const rows = params(); rows[Number(el.dataset.paramName)][0] = el.value.trim(); writeParams(rows); renderForm(); }));
+  $$("[data-param-value]").forEach((el) => el.addEventListener("input", () => { const rows = params(); rows[Number(el.dataset.paramValue)][1] = el.value.trim(); writeParams(rows); checkDraft(); }));
+}
+const hasUnsavedChanges = () => JSON.stringify(form.draft) !== form.savedSnapshot;
+function updateRunState(valid) {
+  const run = $("#run"), save = $("#save-strategy"), note = $("#save-state");
+  if (!run) return;
+  const unsaved = hasUnsavedChanges();
+  run.disabled = !valid || unsaved;
+  save.disabled = !valid || !unsaved;
+  note.className = unsaved ? "notice warn" : "notice good";
+  note.innerHTML = unsaved ? "<strong>Save before running</strong>Save these settings as a strategy to run the backtest." : `<strong>Saved strategy</strong>${esc(form.draft.name)}`;
+}
+function checkDraft() {
+  clearTimeout(form.checkTimer);
+  if ($("#run")) $("#run").disabled = true;
+  form.checkTimer = setTimeout(async () => {
+    const box = $("#draft-check"); if (!box) return;
+    try { const r = await api("/api/strategies/validate", { method: "POST", body: { strategy: form.draft } }); box.className = "notice good"; box.innerHTML = `<strong>Settings are valid</strong>${r.entries_per_day ? `${r.entries_per_day} scheduled ${r.entries_per_day === 1 ? "entry" : "entries"} a day` : "Entries are decided minute by minute"}`; updateRunState(true); }
+    catch (error) { box.className = "notice stop"; box.innerHTML = `<strong>Fix this setting</strong>${esc(error.message)}`; updateRunState(false); }
+  }, 200);
+}
+async function loadStrategy(id) {
+  form.id = id;
+  if (id === NEW_STRATEGY) {
+    form.draft = blankStrategy();
+    form.savedSnapshot = "";
+    form.symbols = form.allSymbols.map((symbol) => ({ symbol, on: symbol === "NIFTY" }));
+    if (form.pendingCode) { setStrategyType("code"); form.draft.name = form.pendingCode.replace(/\.[^.]+$/, ""); form.draft.capital = 200000; form.pendingCode = null; }
+    renderForm();
+    return;
+  }
+  form.draft = clone(await api(`/api/strategies/${encodeURIComponent(id)}`));
+  form.draft.costs ??= {}; form.draft.stop ??= { mode: "none" }; form.draft.target ??= { mode: "none" }; form.draft.daily_limit ??= {}; form.draft.entry_days ??= {}; form.draft.delta_exit ??= { mode: "none" };
+  form.savedSnapshot = JSON.stringify(form.draft);
+  const item = form.list.find((s) => s.id === id);
+  form.symbols = form.allSymbols.map((symbol) => ({ symbol, on: (item.symbols || []).includes(symbol) }));
+  if (form.pendingCode) { setStrategyType("code"); form.draft.name = form.pendingCode.replace(/\.[^.]+$/, ""); form.pendingCode = null; }
+  renderForm();
+}
+async function showBacktest() {
+  page.innerHTML = `<h1>Backtest</h1><p class="lede">Set any parameter, or run your own code, on your candle files.</p><div id="run-message"></div><div class="columns"><div id="form-body"><p class="muted">Loading strategies</p></div>
+  <aside class="aside"><div class="panel stack"><h2>Run</h2><div id="draft-check" class="notice">Checking settings</div><div id="save-state" class="notice">Checking strategy</div><button id="run" class="primary big">${icon("play")}Run backtest</button><button id="save-strategy" style="width:100%">${icon("save")}Save as strategy</button><div id="data-check" class="small"></div></div></aside></div>`;
+  const [list, settings, catalog, code] = await Promise.all([api("/api/strategies"), api("/api/settings"), api("/api/data/catalog"), api("/api/code")]);
+  if (!$("#form-body")) return;
+  form.list = list; form.rates = clone(settings.cost_rates); form.codeFiles = code.files; form.allSymbols = catalog.symbols.map((s) => s.symbol); form.labels = Object.fromEntries(catalog.symbols.map((s) => [s.symbol, s.label || s.symbol]));
+  const ready = catalog.symbols.filter((s) => s.option_files && s.spot_files).map((s) => s.symbol);
+  $("#data-check").innerHTML = ready.length ? `Candle files found for ${ready.map(esc).join(", ")}.` : `<span class="loss"><b>Data not found.</b></span> Add candle files before running.`;
+  const first = list.find((s) => s.supported);
+  if (!first) { $("#form-body").innerHTML = `<div class="notice stop"><strong>No strategies found</strong>Add a strategy file to the strategies folder.</div>`; return; }
+  // Opening the Backtest page always starts a new manual strategy; pick a saved one from "Start from".
+  await loadStrategy(NEW_STRATEGY);
+  $("#save-strategy").addEventListener("click", async () => {
+    try {
+      const chosen = clone(form.symbols), saved = await api("/api/strategies", { method: "POST", body: { strategy: form.draft } });
+      form.list = await api("/api/strategies");
+      await loadStrategy(saved.id);
+      form.symbols.forEach((s) => { const before = chosen.find((x) => x.symbol === s.symbol); if (before) s.on = before.on; });
+      renderForm();
+      toast(saved.created ? `Saved as ${saved.name}` : `Already saved as ${saved.name}`);
+    } catch (error) { fail(error); }
+  });
+  $("#run").addEventListener("click", runBacktest);
+}
+async function runBacktest() {
+  const box = $("#run-message"); box.innerHTML = "";
+  if (hasUnsavedChanges()) { box.innerHTML = `<div class="notice stop" role="alert"><strong>Save before running</strong>Save these settings as a strategy first.</div>`; return; }
+  const symbols = form.symbols.filter((s) => s.on).map((s) => s.symbol);
+  if (!symbols.length) { box.innerHTML = `<div class="notice stop"><strong>Select a symbol</strong>Tick at least one symbol to run.</div>`; return; }
+  try {
+    const job = await api("/api/backtests", { method: "POST", body: { strategy_id: form.id, date_from: form.from, date_to: form.to, symbols } });
+    location.hash = `#results/${job.id}`;
+  } catch (error) {
+    box.innerHTML = error.body?.code === "DATA_NOT_FOUND" ? dataNotFound(error.body.missing) : `<div class="notice stop" role="alert"><strong>Backtest did not start</strong>${esc(error.message)}</div>`;
+    window.scrollTo(0, 0);
+  }
+}
+
+/* Code strategies */
+async function showCode() {
+  const info = await api("/api/code");
+  const suffix = Object.fromEntries(info.languages.map((l) => [l.id, l.suffix]));
+  page.innerHTML = `<h1>Code strategies</h1><p class="lede">Write or upload a strategy in Python, C, C++ or Java. It sees each minute only after it closes.</p><div id="code-message"></div>
+  <div class="columns"><section class="panel stack"><div class="grid"><label class="field">File name<input id="code-name" value="my_strategy.py"></label>${select("Language", 'id="code-language"', "python", info.languages.map((l) => [l.id, l.ready ? l.label : `${l.label} (${l.missing.join(", ")} not installed)`]))}</div>
+  <label class="field">Code<textarea id="code-source" class="editor" spellcheck="false" rows="24"></textarea></label>
+  <div class="row"><button class="primary" id="code-save">${icon("save")}Save code</button><button id="code-check">${icon("circle-check")}Check code</button><button id="code-use">${icon("play")}Use in backtest</button><button id="code-starter">${icon("file-code")}Load starter code</button><label class="upload"><input id="code-upload" type="file" accept=".py,.c,.cpp,.java">${icon("upload")}Upload code file</label></div></section>
+  <aside class="aside stack"><div class="panel"><h2>Saved code</h2><div id="code-files"></div></div><div class="panel small"><h2>Commands</h2><table><tbody>
+  <tr><td><code>STRIKE delta 20 CE</code></td><td>Find a strike</td></tr><tr><td><code>QUOTE 25000 CE</code></td><td>Read a price</td></tr><tr><td><code>SELL CE 25200 1</code></td><td>Add a leg</td></tr><tr><td><code>ENTER 2.0</code></td><td>Place legs, stop at 2x</td></tr><tr><td><code>EXIT</code></td><td>Close open trades</td></tr><tr><td><code>NEXT</code></td><td>Finish this minute</td></tr></tbody></table></div></aside></div>`;
+  const message = (html) => { $("#code-message").innerHTML = html; };
+  const setLanguage = (language) => { $("#code-language").value = language; const name = $("#code-name"); name.value = name.value.replace(/\.[^.]*$/, "") + suffix[language]; };
+  const starter = async () => { const language = $("#code-language").value; $("#code-source").value = (await api(`/api/code/templates/${language}`)).source; };
+  const save = async () => (await api("/api/code/files", { method: "POST", body: { name: $("#code-name").value, source: $("#code-source").value } })).file;
+  const drawFiles = (files) => {
+    $("#code-files").innerHTML = files.length ? `<table class="code-files"><tbody>${files.map((f) => `<tr><td><button data-open-code="${esc(f.file)}">${icon("file-code")}${esc(f.file)}</button></td><td class="num"><button class="danger" data-delete-code="${esc(f.file)}" aria-label="Delete ${esc(f.file)}">${icon("trash-2")}Delete</button></td></tr>`).join("")}</tbody></table>` : `<p class="muted">No saved code yet.</p>`;
+    $$("[data-open-code]").forEach((b) => b.addEventListener("click", async () => { const f = files.find((x) => x.file === b.dataset.openCode); $("#code-source").value = (await api(`/api/code/files/${encodeURIComponent(f.file)}`)).source; $("#code-name").value = f.file; $("#code-language").value = f.language; }));
+    $$("[data-delete-code]").forEach((b) => b.addEventListener("click", async () => { if (!confirm(`Delete ${b.dataset.deleteCode}?`)) return; await api(`/api/code/files/${encodeURIComponent(b.dataset.deleteCode)}`, { method: "DELETE" }).catch(fail); drawFiles((await api("/api/code")).files); }));
+  };
+  drawFiles(info.files);
+  await starter();
+  $("#code-language").addEventListener("change", async (e) => { setLanguage(e.target.value); await starter(); });
+  $("#code-starter").addEventListener("click", starter);
+  $("#code-upload").addEventListener("change", async (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const language = Object.keys(suffix).find((k) => file.name.toLowerCase().endsWith(suffix[k]));
+    if (!language) { message(`<div class="notice stop"><strong>File not accepted</strong>Upload a .py, .c, .cpp or .java file.</div>`); return; }
+    $("#code-source").value = await file.text(); $("#code-name").value = file.name; $("#code-language").value = language; message("");
+  });
+  $("#code-save").addEventListener("click", async () => { try { const name = await save(); message(`<div class="notice good">${esc(name)} saved</div>`); drawFiles((await api("/api/code")).files); } catch (error) { message(`<div class="notice stop"><strong>Code not saved</strong>${esc(error.message)}</div>`); } });
+  $("#code-check").addEventListener("click", async () => { message(`<div class="notice">Checking code</div>`); try { const name = await save(); const r = await api(`/api/code/files/${encodeURIComponent(name)}/check`, { method: "POST" }); message(`<div class="notice good">${esc(r.message)}</div>`); drawFiles((await api("/api/code")).files); } catch (error) { message(`<div class="notice stop" role="alert"><strong>Code check failed</strong><pre class="small">${esc(error.message)}</pre></div>`); } });
+  $("#code-use").addEventListener("click", async () => { try { form.pendingCode = await save(); location.hash = "#backtest"; } catch (error) { message(`<div class="notice stop"><strong>Code not saved</strong>${esc(error.message)}</div>`); } });
+}
+
+/* Results */
+const STATUS = { done: ["Finished", "good"], running: ["Running", "warn"], queued: ["Waiting", "warn"], failed: ["Failed", "bad"], cancelled: ["Cancelled", ""], data_not_found: ["Data not found", "bad"] };
+const statusTag = (s) => `<span class="tag ${(STATUS[s] || [s, ""])[1]}">${esc((STATUS[s] || [s])[0])}</span>`;
+async function showResultsList() {
+  const jobs = await api("/api/backtests");
+  page.innerHTML = `<h1>Results</h1><p class="lede">Every backtest you have run on this computer.</p>${jobs.length ? `<section class="panel"><div class="table-wrap"><table><thead><tr><th>Run</th><th>Strategy</th><th>Dates</th><th>Symbols</th><th>Status</th><th class="num">Net P&amp;L</th><th class="num">Max drawdown</th><th class="num">Trades</th></tr></thead>
+  <tbody>${jobs.map((j) => `<tr class="click" data-open="${j.id}"><td><a href="#results/${j.id}">${j.id}</a></td><td>${esc(j.name)}</td><td>${esc(j.date_from)} to ${esc(j.date_to)}</td><td>${j.symbols.map(esc).join(", ")}</td><td>${statusTag(j.status)}</td><td class="num ${tone(j.metrics?.total_pnl)}">${j.metrics ? signed(j.metrics.total_pnl) : ""}</td><td class="num">${j.metrics ? signed(j.metrics.max_dd) : ""}</td><td class="num">${j.metrics ? inr(j.metrics.entries) : ""}</td></tr>`).join("")}</tbody></table></div></section>` : `<div class="notice">No backtests yet. <a href="#backtest">Run your first backtest</a></div>`}`;
+  $$("[data-open]").forEach((row) => row.addEventListener("click", () => { location.hash = `#results/${row.dataset.open}`; }));
+}
+async function showResult(id) {
+  const job = await api(`/api/backtests/${id}`);
+  if (location.hash !== `#results/${id}`) return;
+  if (["queued", "running"].includes(job.status)) {
+    const p = job.progress || { done: 0, total: 1, message: "Starting" };
+    page.innerHTML = `<h1>${esc(job.name)}</h1><section class="panel stack"><div class="row between"><span>${esc(p.message)}</span>${statusTag(job.status)}</div><div class="progress"><i style="width:${100 * p.done / Math.max(p.total, 1)}%"></i></div><button id="cancel">${icon("x")}Cancel backtest</button></section>`;
+    $("#cancel").addEventListener("click", () => api(`/api/backtests/${id}/cancel`, { method: "POST" }).catch(fail));
+    repeat(() => showResult(id).catch(fail), 700); return;
+  }
+  clearInterval(timer);
+  if (job.status !== "done") {
+    page.innerHTML = `<h1>${esc(job.name)}</h1>${job.status === "data_not_found" ? dataNotFound(job.error?.missing) : `<div class="notice stop" role="alert"><strong>${esc((STATUS[job.status] || [job.status])[0])}</strong>${esc(job.error?.message || "This backtest did not finish.")}</div>`}<a href="#backtest">Back to backtest</a>`; return;
+  }
+  const m = job.metrics, line = curves(job.daily);
+  const tiles = [["Net P&L", signed(m.total_pnl), tone(m.total_pnl)], ["Return", pct(m.return_pct)], ["CAGR", pct(m.cagr_pct)], ["Max drawdown", signed(m.max_dd), "loss"], ["Sharpe", num(m.sharpe)], ["Sortino", num(m.sortino)], ["Calmar", num(m.calmar)], ["Profit factor", num(m.profit_factor)], ["Trades", inr(m.entries)], ["Trade win rate", pct(m.entry_win_rate)], ["Day win rate", pct(m.day_win_rate)], ["Costs", `₹${inr(m.costs)}`], [m.margin_basis === "estimated" ? "Peak margin used (estimated)" : "Peak margin used", m.peak_margin === null || m.peak_margin === undefined ? "Not set" : `₹${inr(m.peak_margin)}`], ["Peak margin utilised", pct(m.peak_utilisation_pct)], ["Average margin utilised", pct(m.avg_utilisation_pct)]];
+  page.innerHTML = `<div class="row between"><div><h1>${esc(job.name)}</h1><p class="lede">${esc(job.date_from)} to ${esc(job.date_to)}, ${job.symbols.map(esc).join(" and ")}</p></div>
+  <div class="row"><a class="button primary" href="/api/backtests/${id}/report.xlsx">${icon("download")}Download Excel report</a>${["trades", "legs", "daily"].map((k) => `<a class="button" href="/api/backtests/${id}/export/${k}.csv">${icon("download")}Download ${k}</a>`).join("")}<button class="danger" id="delete">${icon("trash-2")}Delete</button></div></div>
+  <div class="metrics">${tiles.map(([k, v, c]) => `<div class="metric"><span>${k}</span><b class="${c || ""}">${v}</b></div>`).join("")}</div>
+  <section class="panel"><h2>Cumulative net P&amp;L</h2><div id="equity"></div></section><section class="panel"><h2>Drawdown</h2><div id="drawdown"></div></section>
+  <section class="panel"><h2>Monthly net P&amp;L</h2><div id="monthly"></div></section>
+  ${Object.keys(job.skip_counts).length ? `<section class="panel"><h2>Entries not taken</h2><div class="row">${Object.entries(job.skip_counts).map(([k, v]) => `<span class="tag">${esc(k.replaceAll("_", " "))}: ${inr(v)}</span>`).join("")}</div></section>` : ""}
+  <section class="panel"><h2>Trades</h2><div id="trades"></div></section>`;
+  lineChart($("#equity"), line, { value: (r) => r.equity, label: "Cumulative net profit and loss by day" });
+  lineChart($("#drawdown"), line, { value: (r) => r.drawdown, area: true, color: "var(--loss)", height: 170, label: "Drawdown by day" });
+  barChart($("#monthly"), job.periods.monthly, "Net profit and loss by month");
+  $("#delete").addEventListener("click", async () => { if (confirm("Delete this backtest result?")) { await api(`/api/backtests/${id}`, { method: "DELETE" }); location.hash = "#results"; } });
+  loadTrades(id, 0);
+}
+async function loadTrades(id, offset) {
+  const size = 50, data = await api(`/api/backtests/${id}/trades?offset=${offset}&limit=${size}`);
+  $("#trades").innerHTML = `<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Filled</th><th>Exited</th><th>Legs</th><th>Exit reason</th><th class="num">Gross</th><th class="num">Costs</th><th class="num">Net</th></tr></thead>
+  <tbody>${data.rows.map((t) => `<tr><td>${esc(t.symbol)}</td><td>${esc(t.fill_ts.replace("T", " "))}</td><td>${esc(t.exit_ts.replace("T", " "))}</td><td>${esc(t.legs)}</td><td>${esc(t.exit_reason.replaceAll("_", " "))}${t.flags ? ` <span class="tag warn">${esc(t.flags.replaceAll("_", " "))}</span>` : ""}</td><td class="num">${inr(t.gross_pnl, 2)}</td><td class="num">${inr(t.costs, 2)}</td><td class="num ${tone(t.net_pnl)}">${inr(t.net_pnl, 2)}</td></tr>`).join("")}</tbody></table></div>
+  <div class="row between" style="margin-top:10px"><span class="muted small">${offset + 1} to ${Math.min(offset + size, data.total)} of ${inr(data.total)}</span><span class="row"><button id="prev" ${offset ? "" : "disabled"}>${icon("chevron-left")}Previous</button><button id="next" ${offset + size < data.total ? "" : "disabled"}>Next${icon("chevron-right")}</button></span></div>`;
+  $("#prev").addEventListener("click", () => loadTrades(id, Math.max(offset - size, 0)));
+  $("#next").addEventListener("click", () => loadTrades(id, offset + size));
+}
+
+/* Broker settings shared by Forward test and Settings */
+async function brokerBlock(host, onChange = () => {}) {
+  const info = await api("/api/brokers");
+  const draw = (selected) => {
+    const broker = info.brokers.find((b) => b.id === selected);
+    host.innerHTML = `<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(210px,1fr))">${select("Broker", 'id="broker-pick"', selected, info.brokers.map((b) => [b.id, b.label]))}
+    ${broker.fields.map((f) => `<label class="field">${esc(f.label)}${f.required ? "" : " (optional)"}<input data-cred="${f.name}" type="${f.secret ? "password" : "text"}" autocomplete="off" placeholder="${f.saved ? "Saved. Type to replace." : ""}" value="${f.secret ? "" : esc(f.display)}"></label>`).join("")}</div>
+    <div class="row" style="margin-top:12px"><button class="primary" id="broker-save">${icon("save")}Save ${esc(broker.label)} settings</button><button id="broker-test" ${broker.configured ? "" : "disabled"}>${icon("plug")}Test connection</button>${broker.configured ? `<button class="danger" id="broker-clear">${icon("trash-2")}Remove saved settings</button><span class="tag good">Saved</span>` : `<span class="tag warn">Not saved</span>`}</div><div id="broker-result" style="margin-top:10px"></div>`;
+    $("#broker-pick", host).addEventListener("change", (e) => { draw(e.target.value); onChange(e.target.value, info.brokers.find((b) => b.id === e.target.value)); });
+    $("#broker-save", host).addEventListener("click", async () => {
+      const body = Object.fromEntries($$("[data-cred]", host).map((el) => [el.dataset.cred, el.value]));
+      try { const saved = await api(`/api/brokers/${selected}`, { method: "PUT", body }); info.brokers[info.brokers.findIndex((b) => b.id === selected)] = saved; toast(`${broker.label} settings saved`); draw(selected); onChange(selected, saved); } catch (error) { fail(error); }
+    });
+    $("#broker-test", host).addEventListener("click", async () => {
+      const box = $("#broker-result", host); box.innerHTML = `<span class="muted">Testing connection</span>`;
+      try { const r = await api(`/api/brokers/${selected}/test`, { method: "POST" }); box.innerHTML = `<div class="notice good">${esc(r.message)}</div>`; } catch (error) { box.innerHTML = `<div class="notice stop">${esc(error.message)}</div>`; }
+    });
+    $("#broker-clear", host)?.addEventListener("click", async () => { if (!confirm(`Remove saved ${broker.label} settings?`)) return; const saved = await api(`/api/brokers/${selected}`, { method: "DELETE" }); info.brokers[info.brokers.findIndex((b) => b.id === selected)] = saved; draw(selected); onChange(selected, saved); });
+  };
+  draw(info.selected); onChange(info.selected, info.brokers.find((b) => b.id === info.selected));
+  return () => $("#broker-pick", host).value;
+}
+
+/* Forward test */
+let liveSocket = null;
+let liveRetryAt = 0;
+async function showForward() {
+  const [list, sessions, catalog, brokers] = await Promise.all([api("/api/strategies"), api("/api/forward"), api("/api/data/catalog"), api("/api/brokers")]);
+  if (location.hash.split("/")[0] !== "#forward") return;
+  const usable = list.filter((s) => s.supported);
+  const broker = brokers.brokers.find((b) => b.id === brokers.selected);
+  page.innerHTML = `<h1>Forward test</h1><p class="lede">Every live tick is checked against your strategy rules. Fills are simulated and no order is sent to your broker.</p>
+  <div id="manual-box"></div>
+  <div class="columns"><div><section class="panel"><div class="row between" style="margin-bottom:12px"><h2 style="margin:0">Strategies</h2><div class="row"><button id="legs-open" class="primary">${icon("list-plus")}Strategy builder</button><button id="manual-open">${icon("plus")}Manual forward test</button></div></div><div id="sessions"></div></section></div>
+  <aside class="aside"><div class="panel stack"><h2>Start a strategy</h2>
+  ${select("Strategy", 'id="fw-strategy"', usable[0]?.id, usable.map((s) => [s.id, `${s.name} (${s.id.split(":")[1]})`]))}<div id="fw-symbols" class="row"></div>
+  ${broker?.configured ? `<p class="small muted">Live prices from ${esc(broker.label)}. <a href="#settings">Change in Settings</a></p>` : `<div class="notice warn"><strong>Broker not set up</strong><a href="#settings">Save your broker settings</a> to receive live prices.</div>`}
+  <button id="fw-start" class="primary big" ${broker?.configured ? "" : "disabled"}>${icon("play")}Start forward test</button><div id="fw-message"></div></div></aside></div>`;
+  const drawSymbols = () => { const item = usable.find((s) => s.id === $("#fw-strategy").value); $("#fw-symbols").innerHTML = catalog.symbols.map((c) => `<label class="check"><input type="checkbox" data-fw="${c.symbol}" ${(item?.symbols || []).includes(c.symbol) ? "checked" : ""}>${esc(c.label || c.symbol)}</label>`).join(""); };
+  $("#fw-strategy").addEventListener("change", drawSymbols); drawSymbols();
+  $("#fw-start").addEventListener("click", async () => {
+    const box = $("#fw-message"); box.innerHTML = "";
+    const symbols = $$("[data-fw]").filter((el) => el.checked).map((el) => el.dataset.fw);
+    if (!symbols.length) { box.innerHTML = `<div class="notice stop">Tick at least one instrument.</div>`; return; }
+    try {
+      const strategy = await api(`/api/strategies/${encodeURIComponent($("#fw-strategy").value)}`);
+      const r = await api("/api/forward", { method: "POST", body: { name: strategy.name || "Strategy", broker: brokers.selected, strategy, symbols, strategy_id: $("#fw-strategy").value } });
+      location.hash = `#forward/${r.id}`;
+    } catch (error) { box.innerHTML = `<div class="notice stop" role="alert"><strong>Forward test did not start</strong>${esc(error.message)}</div>`; }
+  });
+  $("#sessions").innerHTML = sessions.length ? `<div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Instruments</th><th>Status</th><th class="num">Margin used</th><th class="num">Utilised</th><th class="num">Open</th><th class="num">Closed</th><th class="num">Net P&amp;L</th><th><span class="sr-only">Delete</span></th></tr></thead><tbody>${sessions.map((s) => `<tr class="click" data-session="${s.id}"><td><a href="#forward/${s.id}">${esc(s.strategy || s.name)}</a>${s.strategy_file ? `<div class="small muted">${esc(s.strategy_file)}</div>` : s.manual ? `<div class="small muted">Manual</div>` : ""}</td><td>${s.symbols.map(esc).join(", ")}</td><td>${sessionTag(s.status)}</td><td class="num">${rupees(s.margin_used)}</td><td class="num">${usedPct(s.margin_utilisation)}</td><td class="num">${s.open_positions}</td><td class="num">${s.closed_trades}</td><td class="num ${tone(s.net_pnl)}">${signed(s.net_pnl)}</td><td><button class="danger" data-delete="${s.id}" data-label="${esc(s.strategy || s.name)}" data-live="${["running", "waiting"].includes(s.status) ? 1 : 0}" aria-label="Delete ${esc(s.strategy || s.name)}">${icon("trash-2")}Delete</button></td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">No forward tests yet. Start a saved strategy, or a manual forward test.</p>`;
+  $$("[data-session]").forEach((row) => row.addEventListener("click", () => { location.hash = `#forward/${row.dataset.session}`; }));
+  $$("[data-delete]").forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); deleteSession(button.dataset.delete, button.dataset.label, button.dataset.live === "1").then((done) => done && showForward()); }));
+  $("#manual-open").addEventListener("click", () => manualForm(catalog, brokers, broker));
+  $("#legs-open").addEventListener("click", () => { if (location.hash === "#forward/builder") legBuilder(brokers.selected).catch(fail); else location.hash = "#forward/builder"; });
+  return brokers.selected;
+}
+async function deleteSession(id, label, live) {
+  if (!confirm(`Delete "${label}" and all its paper trades from the database?${live ? " The test is running and will stop." : ""} This cannot be undone.`)) return false;
+  try { await api(`/api/forward/${id}`, { method: "DELETE" }); toast(`${label} deleted`); return true; } catch (error) { fail(error); return false; }
+}
+let manualTemplates = null;
+async function manualForm(catalog, brokers, broker) {
+  manualTemplates ??= await api("/api/forward/templates");
+  const box = $("#manual-box"), t = manualTemplates;
+  const values = { template: t[0].id, symbols: ["NIFTY"], entry_time: "09:20", entry_dte: "0", expiry: "current_week", exit_mode: "expiry", exit_time: "15:30", lots: 1, capital: 200000, stop_loss: "", target_pct: "", name: "" };
+  const draw = () => {
+    const item = t.find((x) => x.id === values.template);
+    values.distance ??= item.distance; values.delta ??= item.delta; values.delta_exit_multiple ??= item.delta_exit_multiple;
+    const field = (label, key, type = "number", extra = "") => `<label class="field">${esc(label)}<input data-manual="${key}" type="${type}" value="${esc(values[key] ?? "")}" ${type === "number" ? 'step="any"' : ""} ${extra}></label>`;
+    const legs = item.legs.map((l) => `${l.action === "BUY" ? "Buy" : "Sell"} ${l.lots > 1 ? `${l.lots} x ` : ""}${l.type} ${l.at === "delta" ? `at ${values.delta || "?"} delta` : l.at === 0 ? "ATM" : `${Math.abs(l.at * (values.distance || 0))} strikes ${l.at > 0 ? "out of" : "in"} the money`}`).join(", ");
+    box.innerHTML = `<section class="panel"><div class="row between"><h2 style="margin:0">Manual forward test</h2><button id="manual-close">${icon("x")}Close</button></div>
+    <p class="small muted">Paper trade only. No order is sent to your broker.</p>
+    <div class="grid">${select("Strategy", 'id="manual-template"', values.template, t.map((x) => [x.id, x.label]))}${field("Name (optional)", "name", "text", `placeholder="${esc(item.label)}"`)}
+    ${field("Entry time", "entry_time", "time")}${field("Enter on days to expiry (blank = every day)", "entry_dte", "text")}
+    ${select("Expiry", 'data-manual-choice="expiry"', values.expiry, [["current_week", "Current week"], ["next_week", "Next week"], ["current_month", "Current month"]])}
+    ${select("Exit", 'data-manual-choice="exit_mode"', values.exit_mode, [["expiry", "Hold to expiry, settle at market close"], ["intraday", "Exit the same day at a time"]])}
+    ${values.exit_mode === "intraday" ? field("Exit time", "exit_time", "time") : ""}
+    ${field("Lots per entry", "lots")}${field("Capital (₹)", "capital")}
+    ${item.uses === "distance" ? field("Distance (strikes from ATM)", "distance", "number", 'min="1" step="1"') : ""}
+    ${item.uses === "delta" ? field("Delta (20 means 0.20)", "delta") : ""}
+    ${item.delta_exit_multiple ? field("Exit a sold leg when its delta is this many times entry", "delta_exit_multiple") : ""}
+    ${field("Stop loss (₹ loss, blank = none)", "stop_loss")}${item.credit ? field("Target (% of credit, blank = none)", "target_pct") : ""}</div>
+    <p class="small" style="margin:12px 0 0">${esc(item.about)} Legs: ${esc(legs)}.</p>
+    <div class="row" style="margin-top:12px"><span class="muted small">Instruments:</span>${catalog.symbols.map((c) => `<label class="check"><input type="checkbox" data-manual-symbol="${c.symbol}" ${values.symbols.includes(c.symbol) ? "checked" : ""}>${esc(c.label || c.symbol)}</label>`).join("")}</div>
+    ${broker?.configured ? `<p class="small muted">Live prices from ${esc(broker.label)}.</p>` : `<div class="notice warn"><strong>Broker not set up</strong><a href="#settings">Save your broker settings</a> to receive live prices.</div>`}
+    <div class="row" style="margin-top:12px"><button id="manual-start" class="primary" ${broker?.configured ? "" : "disabled"}>${icon("play")}Start manual forward test</button></div><div id="manual-message" style="margin-top:10px"></div></section>`;
+    $("#manual-close").addEventListener("click", () => { box.innerHTML = ""; });
+    $("#manual-template").addEventListener("change", (e) => { values.template = e.target.value; values.distance = values.delta = values.delta_exit_multiple = undefined; draw(); });
+    $$("[data-manual]", box).forEach((el) => el.addEventListener("input", () => { values[el.dataset.manual] = el.value; }));
+    $$("[data-manual]", box).forEach((el) => ["distance", "delta"].includes(el.dataset.manual) && el.addEventListener("change", draw));
+    $$("[data-manual-choice]", box).forEach((el) => el.addEventListener("change", () => { values[el.dataset.manualChoice] = el.value; draw(); }));
+    $$("[data-manual-symbol]", box).forEach((el) => el.addEventListener("change", () => { values.symbols = $$("[data-manual-symbol]", box).filter((x) => x.checked).map((x) => x.dataset.manualSymbol); }));
+    $("#manual-start").addEventListener("click", async () => {
+      const message = $("#manual-message"); message.innerHTML = "";
+      if (!values.symbols.length) { message.innerHTML = `<div class="notice stop">Tick at least one instrument.</div>`; return; }
+      const optional = (v) => v === "" || v === null || v === undefined ? null : Number(v);
+      const body = { template: values.template, broker: brokers.selected, symbols: values.symbols, name: values.name || null, entry_time: values.entry_time, exit_mode: values.exit_mode, exit_time: values.exit_time,
+        lots: Number(values.lots), capital: Number(values.capital), expiry: values.expiry, entry_dte: String(values.entry_dte).split(",").map((x) => x.trim()).filter(Boolean).map(Number),
+        distance: item.uses === "distance" ? optional(values.distance) : null, delta: item.uses === "delta" ? optional(values.delta) : null,
+        delta_exit_multiple: item.delta_exit_multiple ? optional(values.delta_exit_multiple) : null, stop_loss: optional(values.stop_loss), target_pct: item.credit ? optional(values.target_pct) : null };
+      try { const r = await api("/api/forward/manual", { method: "POST", body }); location.hash = `#forward/${r.id}`; }
+      catch (error) { message.innerHTML = `<div class="notice stop" role="alert"><strong>Forward test did not start</strong>${esc(error.message)}</div>`; }
+    });
+  };
+  draw();
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+const rupees = (v) => v === null || v === undefined ? "Not set" : `₹${inr(v)}`;
+const usedPct = (v) => v === null || v === undefined ? "Not set" : `${inr(v, 1)}%`;
+function drawMargin(d) {
+  const used = $("#margin-used"), share = $("#margin-util"), allocated = $("#margin-allocated");
+  if (allocated) allocated.textContent = rupees(d.margin_allocated);
+  if (used) used.textContent = rupees(d.margin_used);
+  if (share) share.textContent = usedPct(d.margin_utilisation);
+}
+const sessionTag = (s) => `<span class="tag ${{ running: "good", waiting: "warn", error: "bad" }[s] || ""}">${{ running: "Running", waiting: "Waiting for market", error: "Stopped by error", stopped: "Stopped" }[s] || esc(s)}</span>`;
+function connectLive(id) {
+  if (liveSocket && liveSocket.sessionId === id && liveSocket.readyState <= 1) return;
+  if (Date.now() < liveRetryAt) return;
+  if (liveSocket) liveSocket.close();
+  try { liveSocket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/forward/${id}/live`); } catch { liveSocket = null; return; }
+  liveSocket.sessionId = id;
+  liveSocket.onmessage = (event) => {
+    const d = JSON.parse(event.data);
+    if (location.hash !== `#forward/${id}`) { liveSocket?.close(); return; }
+    if (d.running === false) return;
+    if (d.shape !== page.dataset.shape) { showSession(id).catch(fail); return; }
+    const net = $("#net-pnl");
+    if (net) { net.textContent = signed(d.net_pnl); net.className = tone(d.net_pnl); }
+    drawMargin(d);
+    for (const [key, [bid, ask]] of Object.entries(d.depth || {})) {
+      const b = $(`[data-bid="${key}"]`), a = $(`[data-ask="${key}"]`);
+      if (b) b.textContent = bid === null || bid === undefined ? "–" : inr(bid, 2);
+      if (a) a.textContent = ask === null || ask === undefined ? "–" : inr(ask, 2);
+    }
+    const note = $("#depth-note");
+    if (note && d.depth !== undefined) note.textContent = d.depth_error || "Bid and ask from the broker, refreshed every 1.5 seconds.";
+    for (const [key, [ltp, pnl]] of Object.entries(d.legs)) {
+      const price = $(`[data-ltp="${key}"]`), value = $(`[data-pnl="${key}"]`);
+      if (price) price.textContent = inr(ltp, 2);
+      if (value) { value.textContent = inr(pnl, 2); value.className = `num ${tone(pnl)}`; }
+    }
+  };
+  liveSocket.onopen = () => { liveSocket.opened = true; };
+  liveSocket.onclose = () => { if (liveSocket && liveSocket.sessionId === id) { if (!liveSocket.opened) liveRetryAt = Date.now() + 30000; liveSocket = null; } };
+}
+async function showSession(id) {
+  const s = await api(`/api/forward/${id}`);
+  if (location.hash !== `#forward/${id}`) return;
+  const legs = (p) => p.legs.map((l) => `${l.action[0]} ${l.label || `${l.strike}${l.type}`}`).join(" | ");
+  const openRows = s.open.flatMap((p) => p.legs.map((l, i) => [l, i]).filter(([l]) => l.exit === undefined).map(([l, i]) => {
+    const key = `${p.id}-${i}`, v = (l.action === "BUY" ? 1 : -1) * (l.last - l.entry) * l.qty;
+    return `<tr><td>${esc(p.symbol)}</td><td>${esc(p.expiry)}</td><td>${esc(l.action)} ${esc(l.label || `${l.strike}${l.type}`)}${l.lots ? `<div class="small muted">${inr(l.lots)} lot</div>` : ""}</td><td class="num">${inr(l.qty)}</td><td class="num">${inr(l.entry, 2)}</td><td class="num bid" data-bid="${key}">–</td><td class="num ask" data-ask="${key}">–</td><td class="num ltp" data-ltp="${key}">${inr(l.last, 2)}</td><td class="num ${tone(v)}" data-pnl="${key}">${inr(v, 2)}</td></tr>`;
+  })).join("");
+  page.dataset.shape = s.shape || "";
+  page.innerHTML = `<div class="row between"><div><h1>${esc(s.strategy || s.name)}</h1><p class="lede">${s.strategy_file ? `Strategy file ${esc(s.strategy_file)}. ` : s.manual ? "Manual strategy. " : ""}Instruments: ${s.symbols.map(esc).join(", ")}</p></div><div class="row">${sessionTag(s.status)}<a class="button" href="/api/forward/${id}/report.xlsx">${icon("download")}Download Excel report</a>${["running", "waiting", "error"].includes(s.status) ? `<button class="danger" id="stop">${icon("square")}Stop test</button>` : ""}<button class="danger" id="delete-session">${icon("trash-2")}Delete</button><a href="#forward">All strategies</a></div></div>
+  ${s.message ? `<div class="notice warn" role="status">${esc(s.message)}</div>` : ""}
+  <div class="metrics"><div class="metric"><span>Net P&amp;L</span><b id="net-pnl" class="${tone(s.net_pnl)}">${signed(s.net_pnl)}</b></div><div class="metric"><span>Margin allocated</span><b id="margin-allocated">${rupees(s.margin_allocated)}</b></div><div class="metric"><span>Margin used${s.margin_basis === "estimated" ? " (estimated)" : ""}</span><b id="margin-used">${rupees(s.margin_used)}</b></div><div class="metric"><span>Margin utilised${s.margin_basis === "estimated" ? " (estimated)" : ""}</span><b id="margin-util">${usedPct(s.margin_utilisation)}</b></div><div class="metric"><span>Open positions</span><b>${s.open_positions}</b></div><div class="metric"><span>Closed trades</span><b>${s.closed_trades}</b></div></div>
+  ${s.margin_basis === "estimated" ? `<p class="small muted">This strategy sets no margin, so margin used is estimated like exchange margin. It is the largest loss of the position for any price within the instrument's price_scan of today's level (9.15% for NIFTY and SENSEX), at today's prices, plus 2% exposure margin on every sold option and another 2% on its expiry day, and bought options count their premium. Rates are in config/instruments.json. Your broker's figure can differ slightly.</p>` : ""}
+  <section class="panel"><h2>Open positions</h2>${openRows ? `<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Expiry</th><th>Leg</th><th class="num">Qty</th><th class="num">Entry</th><th class="num bid">Bid</th><th class="num ask">Ask</th><th class="num ltp">LTP</th><th class="num">P&amp;L</th></tr></thead><tbody>${openRows}</tbody></table></div><p id="depth-note" class="small muted" style="margin:8px 0 0">${["running", "waiting"].includes(s.status) ? "Bid and ask load from the broker every 1.5 seconds." : "Bid and ask show while the test is running."}</p>` : `<p class="muted">No open positions.</p>`}</section>
+  ${(s.pending_legs || []).length ? `<section class="panel"><h2>Waiting to fill</h2><p class="small muted">These legs execute together once every leg's market is trading. Each fills at its first live price.</p><div class="table-wrap"><table><thead><tr><th>Leg</th><th>Side</th><th class="num">Lots</th><th class="num">Qty</th><th>Status</th></tr></thead><tbody>${s.pending_legs.map((l) => `<tr><td>${esc(l.label || `${l.strike}${l.type}`)}</td><td>${esc(l.action)}</td><td class="num">${l.lots ?? ""}</td><td class="num">${inr(l.qty)}</td><td>${l.entry !== undefined ? `Filled at ${inr(l.entry, 2)}` : "Waiting"}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
+  <section class="panel"><h2>Closed trades</h2>${s.closed.length ? `<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Entered</th><th>Exited</th><th>Legs</th><th>Reason</th><th class="num">Costs</th><th class="num">Net</th></tr></thead><tbody>${s.closed.map((t) => `<tr><td>${esc(t.symbol)}</td><td>${esc(t.fill_ts.replace("T", " "))}</td><td>${esc(t.exit_ts.replace("T", " "))}</td><td>${esc(legs(t))}</td><td>${esc(t.exit_reason.replaceAll("_", " "))}</td><td class="num">${inr(t.costs, 2)}</td><td class="num ${tone(t.net_pnl)}">${inr(t.net_pnl, 2)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">No closed trades yet.</p>`}</section>
+  <section class="panel"><h2>Activity</h2><div class="table-wrap"><table><tbody>${s.events.map((e) => `<tr><td class="muted" style="white-space:nowrap">${esc(e.ts.replace("T", " "))}</td><td>${esc(e.text)}</td></tr>`).join("")}</tbody></table></div></section>`;
+  $("#delete-session").addEventListener("click", async () => { if (await deleteSession(id, s.strategy || s.name, ["running", "waiting"].includes(s.status))) { if (liveSocket) liveSocket.close(); location.hash = "#forward"; } });
+  $("#stop")?.addEventListener("click", async () => { if (confirm("Stop this test and close its paper positions?")) { await api(`/api/forward/${id}/stop`, { method: "POST" }).catch(fail); showSession(id); } });
+  if (["running", "waiting"].includes(s.status)) {
+    connectLive(id);
+    repeat(() => showSession(id).catch(fail), liveSocket && liveSocket.readyState === 1 ? 5000 : 1500);
+  } else { clearInterval(timer); if (liveSocket) liveSocket.close(); }
+}
+
+/* Leg builder: ready-made or hand-picked legs (up to 8) from the broker's instrument file, analysed live and executed as a paper trade */
+const SEGMENTS = [["NSE_FO", "NSE F&O"], ["BSE_FO", "BSE F&O"], ["MCX_FO", "MCX"], ["NSE_EQ", "NSE equity"], ["BSE_EQ", "BSE equity"], ["NSE_COM", "NSE commodity"], ["NCD_FO", "NSE currency"], ["BCD_FO", "BSE currency"]];
+const OPTION_SEGMENTS = ["NSE_FO", "BSE_FO", "MCX_FO", "NSE_COM", "NCD_FO", "BCD_FO"];
+const PREFERRED = ["NIFTY", "SENSEX", "CRUDEOIL", "RELIANCE", "USDINR"];
+const MAX_LEGS = 8;
+const builder = {
+  broker: null, legs: [], symbols: {}, quotes: {}, quoteError: "", feed: "", file: null, socket: null, multiplier: 1,
+  ready: { segment: "NSE_FO", symbol: "NIFTY", expiry: "", expiries: [], underlyingKey: "", futureKey: "", category: "Neutral", template: null, label: "", width: null, hedge: null, shift: 0, step: null, usesWidth: false, usesHedge: false, waiting: null },
+  templates: null, analysis: null, analysisError: "", analyseTimer: null, analysedAt: 0,
+  extra: { name: "", stop_loss: "", target: "", exit_time: "", capital: "" },
+};
+const newLeg = (from) => ({ segment: from?.segment || "NSE_FO", symbol: from?.symbol || "NIFTY", type: from?.type || "CE", expiry: from?.expiry || "", strike: from?.strike ?? null, side: "BUY", lots: 1, baseLots: 1, price: null, priceManual: false, contracts: null, row: null });
+const price = (v) => v === null || v === undefined ? "–" : inr(v, 2);
+const brokerQuery = () => `broker=${encodeURIComponent(builder.broker)}`;
+const options = (items, chosen) => items.map(([value, text]) => `<option value="${esc(value)}" ${String(value) === String(chosen) ? "selected" : ""}>${esc(text)}</option>`).join("");
+const away = (v) => Math.sign(v) * Math.round(Math.abs(v));                // halves away from zero, as Sensibull shows them
+const money = (v) => v === null || v === undefined ? "–" : `${v < 0 ? "-" : ""}₹${inr(Math.abs(away(v)))}`;
+const signedMoney = (v) => v === null || v === undefined ? "–" : `${v > 0 ? "+" : v < 0 ? "-" : ""}₹${inr(Math.abs(away(v)))}`;
+const pctText = (v) => v === null || v === undefined ? "" : ` (${v > 0 ? "+" : ""}${inr(v, 1)}%)`;
+async function builderSymbols(segment) {
+  builder.symbols[segment] ??= await api(`/api/instruments/symbols?segment=${encodeURIComponent(segment)}&${brokerQuery()}`);
+  return builder.symbols[segment];
+}
+async function loadContracts(leg) {
+  const list = await builderSymbols(leg.segment);
+  let item = list.find((s) => s.symbol === leg.symbol);
+  if (!item) { item = list.find((s) => PREFERRED.includes(s.symbol)) || list[0]; leg.symbol = item?.symbol || ""; leg.expiry = ""; leg.strike = null; }
+  if (!item) { leg.contracts = null; leg.row = null; return; }
+  if (!item.types.includes(leg.type)) leg.type = item.types[0];
+  const q = new URLSearchParams({ segment: leg.segment, underlying: leg.symbol, type: leg.type, expiry: leg.expiry || "", broker: builder.broker });
+  leg.contracts = await api(`/api/instruments/contracts?${q}`);
+  leg.expiry = leg.contracts.expiry;
+  const rows = leg.contracts.rows;
+  if (["CE", "PE"].includes(leg.type)) {
+    let row = rows.find((r) => r.strike === leg.strike);
+    const spot = builder.quotes[leg.contracts.underlying_key]?.ltp;
+    if (!row && spot) row = rows.reduce((a, b) => Math.abs(b.strike - spot) < Math.abs(a.strike - spot) ? b : a);
+    leg.needsAtm = !row;          // no underlying price yet: pick the ATM strike once it streams in
+    leg.row = row || rows[Math.floor(rows.length / 2)];
+    leg.strike = leg.row?.strike ?? null;
+  } else { leg.row = rows[0]; leg.strike = null; leg.needsAtm = false; }
+}
+const legPrice = (leg) => leg.priceManual ? leg.price : (leg.row ? builder.quotes[leg.row.key]?.ltp ?? leg.price : null);
+
+/* ready-made strategies */
+async function readyInstrument() {
+  const r = builder.ready;
+  const list = await builderSymbols(r.segment);
+  const item = list.find((s) => s.symbol === r.symbol) || list.find((s) => PREFERRED.includes(s.symbol)) || list[0];
+  if (!item) { r.expiries = []; return; }
+  r.symbol = item.symbol;
+  const kind = item.types.find((t) => t === "CE" || t === "PE");
+  if (!kind) { r.expiries = []; r.underlyingKey = ""; return; }
+  const chain = await api(`/api/instruments/contracts?${new URLSearchParams({ segment: r.segment, underlying: r.symbol, type: kind, expiry: r.expiry || "", broker: builder.broker })}`);
+  r.expiries = chain.expiries; r.expiry = chain.expiry; r.underlyingKey = chain.underlying_key;
+  r.futureKey = "";
+  if (item.types.includes("FUT")) {
+    try { const fut = await api(`/api/instruments/contracts?${new URLSearchParams({ segment: r.segment, underlying: r.symbol, type: "FUT", broker: builder.broker })}`); r.futureKey = fut.rows[0]?.key || ""; } catch { r.futureKey = ""; }
+  }
+}
+async function applyTemplate(id) {
+  const r = builder.ready;
+  if (id !== r.template) { r.width = null; r.hedge = null; r.shift = 0; }
+  r.template = id;
+  const spot = builder.quotes[r.underlyingKey]?.ltp;
+  if (!spot) { r.waiting = id; drawBuilder(); streamQuotes(); return; }      // built as soon as the underlying price arrives
+  r.waiting = null;
+  try {
+    const built = await api("/api/readymade/build", { method: "POST", body: { template: id, segment: r.segment, underlying: r.symbol, expiry: r.expiry, spot, width: r.width, hedge: r.hedge, shift: r.shift, multiplier: builder.multiplier, broker: builder.broker } });
+    Object.assign(r, { label: built.label, width: built.width, hedge: built.hedge, step: built.step, usesWidth: built.uses_width, usesHedge: built.uses_hedge, expiry: built.expiry });
+    const legs = built.legs.map((l) => ({ ...newLeg({ segment: r.segment, symbol: r.symbol, type: l.type, expiry: built.expiry, strike: l.strike }), side: l.action, lots: l.lots, baseLots: l.lots / builder.multiplier }));
+    for (const leg of legs) await loadContracts(leg);
+    builder.legs = legs;
+  } catch (error) { fail(error); }
+  drawBuilder(); streamQuotes(); scheduleAnalyse(0);
+}
+function readyHtml() {
+  const r = builder.ready, list = builder.templates?.strategies || [];
+  const segments = SEGMENTS.filter(([s]) => OPTION_SEGMENTS.includes(s) && (builder.file?.segments || []).some((x) => x.id === s));
+  const symbols = (builder.symbols[r.segment] || []).filter((s) => s.types.some((t) => t === "CE" || t === "PE"));
+  const spot = builder.quotes[r.underlyingKey]?.ltp;
+  return `<div class="ready"><div class="row ready-head"><h3>Ready-made</h3>
+    <label class="field inline">Instrument<select id="ready-segment">${options(segments, r.segment)}</select></label>
+    <label class="field inline"><span class="sr-only">Symbol</span><select id="ready-symbol" class="sym">${options(symbols.map((s) => [s.symbol, s.symbol]), r.symbol)}</select></label>
+    <label class="field inline">Expiry<select id="ready-expiry">${options(r.expiries.map((e) => [e, e]), r.expiry)}</select></label>
+    <span class="small">${esc(r.symbol)} <b class="ltp">${spot ? inr(spot, 2) : "–"}</b></span></div>
+    <div class="row chips" role="tablist">${(builder.templates?.categories || []).map((c) => `<button type="button" role="tab" class="chip ${c === r.category ? "on" : ""}" aria-selected="${c === r.category}" data-category="${c}">${c}</button>`).join("")}</div>
+    <div class="row strategies">${list.filter((s) => s.category === r.category).map((s) => `<button type="button" class="strategy ${s.id === r.template ? "on" : ""}" data-template="${s.id}">${esc(s.label)}</button>`).join("")}</div>
+    ${r.waiting ? `<p class="small muted">Waiting for the ${esc(r.symbol)} price to place ${esc(list.find((s) => s.id === r.waiting)?.label || "")} at the money.</p>` : ""}</div>`;
+}
+function controlsHtml() {
+  const r = builder.ready, on = !!r.template;
+  const stepper = (label, key, value, enabled) => `<div class="stepper ${enabled ? "" : "off"}"><span>${label}</span><button type="button" data-step="${key}" data-dir="-1" ${enabled ? "" : "disabled"} aria-label="${label} down">${icon("minus")}</button><input data-step-input="${key}" type="number" value="${enabled ? esc(value) : ""}" placeholder="-" ${enabled ? "" : "disabled"} aria-label="${label}"><button type="button" data-step="${key}" data-dir="1" ${enabled ? "" : "disabled"} aria-label="${label} up">${icon("plus")}</button></div>`;
+  return `<div class="row controls">${stepper("Shift", "shift", r.shift, on)}${stepper("Width", "width", r.width ?? 0, on && r.usesWidth)}${stepper("Hedge", "hedge", r.hedge ?? 0, on && r.usesHedge)}
+    <label class="field inline">Multiplier<select id="multiplier">${options(Array.from({ length: 20 }, (_, i) => [i + 1, i + 1]), builder.multiplier)}</select></label>
+    ${r.template ? `<span class="small muted">${esc(r.label)}${r.step ? `, strike step ${inr(r.step)}` : ""}</span>` : ""}</div>`;
+}
+
+/* leg table */
+function legRow(leg, i) {
+  const list = builder.symbols[leg.segment] || [], item = list.find((s) => s.symbol === leg.symbol), c = leg.contracts, q = leg.row ? builder.quotes[leg.row.key] || {} : {};
+  const strikes = c && ["CE", "PE"].includes(leg.type) ? c.rows : [];
+  const segments = SEGMENTS.filter(([s]) => (builder.file?.segments || []).some((x) => x.id === s));
+  const lot = leg.row?.units_per_lot, shown = legPrice(leg);
+  return `<tr data-leg="${i}"><th scope="row">L${i + 1}</th>
+  <td><select aria-label="Leg ${i + 1} segment" data-l="segment">${options(segments, leg.segment)}</select></td>
+  <td><select aria-label="Leg ${i + 1} symbol" data-l="symbol" class="sym">${options(list.map((s) => [s.symbol, s.symbol]), leg.symbol)}</select></td>
+  <td><select aria-label="Leg ${i + 1} type" data-l="type">${options((item?.types || [leg.type]).map((t) => [t, t]), leg.type)}</select></td>
+  <td>${c && c.expiries.length ? `<select aria-label="Leg ${i + 1} expiry" data-l="expiry">${options(c.expiries.map((e) => [e, e]), leg.expiry)}</select>` : `<span class="muted">–</span>`}</td>
+  <td>${strikes.length ? `<select aria-label="Leg ${i + 1} strike" data-l="strike">${options(strikes.map((r) => [r.strike, inr(r.strike, r.strike % 1 ? 2 : 0)]), leg.strike)}</select>` : `<span class="muted">–</span>`}</td>
+  <td class="num ask" data-q="ask">${price(q.ask)}</td><td class="num bid" data-q="bid">${price(q.bid)}</td>
+  <td><select aria-label="Leg ${i + 1} side" data-l="side" class="side ${leg.side === "BUY" ? "buy" : "sell"}">${options([["BUY", "Buy"], ["SELL", "Sell"]], leg.side)}</select></td>
+  <td class="num">${lot ? inr(lot, lot % 1 ? 2 : 0) : "–"}</td>
+  <td><input aria-label="Leg ${i + 1} lots" data-l="lots" type="number" min="1" step="1" value="${esc(leg.lots)}" class="lots"></td>
+  <td class="num">${lot ? inr(lot * (Number(leg.lots) || 0), 2).replace(/\.00$/, "") : "–"}</td>
+  <td class="small token">${leg.row ? `<span class="${q.ltp ? "live" : "muted"}" title="${esc(`${leg.row.symbol} (${leg.row.key})`)}">● ${esc(leg.row.token)}</span>` : `<span class="muted">None</span>`}</td>
+  <td class="num ltp" data-q="ltp">${price(q.ltp)}</td>
+  <td><input aria-label="Leg ${i + 1} price for the analysis" data-l="price" type="number" step="0.05" min="0" class="price ${leg.priceManual ? "manual" : ""}" value="${shown === null || shown === undefined ? "" : esc(shown)}"></td>
+  <td><button type="button" class="icon-only" data-remove-leg="${i}" aria-label="Remove leg ${i + 1}">${icon("trash-2")}</button></td></tr>`;
+}
+
+/* analysis */
+function scheduleAnalyse() {
+  // Live: every tick asks for a fresh analysis at once. While one is being worked out, newer ticks are folded into a
+  // single re-run that starts the moment it finishes, so the panel always shows the latest prices without a backlog.
+  if (builder.analysing) { builder.analyseAgain = true; return; }
+  builder.analysing = true;
+  builder.analyseAgain = false;
+  runAnalyse().finally(() => {
+    builder.analysing = false;
+    builder.analysedAt = Date.now();
+    if (builder.analyseAgain && $("#manual-box .leg-builder")) scheduleAnalyse();
+  });
+}
+async function runAnalyse() {
+  const legs = builder.legs, first = legs[0];
+  if (!legs.length || legs.some((l) => !l.row)) { builder.analysis = null; builder.analysisError = "Every leg needs an instrument."; return paintAnalysis(); }
+  if (legs.some((l) => l.type === "EQ")) { builder.analysis = null; builder.analysisError = "The analysis covers options and futures."; return paintAnalysis(); }
+  const spot = builder.quotes[first.contracts?.underlying_key]?.ltp;
+  const prices = legs.map(legPrice);
+  if (!spot) { builder.analysisError = `Waiting for the ${first.symbol} price.`; return paintAnalysis(); }
+  if (prices.some((p) => p === null || p === undefined || p === "")) { builder.analysisError = "Waiting for a price on every leg."; return paintAnalysis(); }
+  const futureKey = builder.ready.symbol === first.symbol ? builder.ready.futureKey : "";
+  const forward = futureKey ? builder.quotes[futureKey]?.ltp : null;
+  try {
+    builder.analysis = await api("/api/analyse", { method: "POST", body: { broker: builder.broker, spot, forward, legs: legs.map((l, i) => ({ key: l.row.key, action: l.side, lots: Number(l.lots), price: Number(prices[i]) })) } });
+    builder.analysisError = "";
+  } catch (error) { builder.analysisError = error.message; }
+  paintAnalysis();
+}
+function summaryHtml(a) {
+  const be = a.breakevens.length ? a.breakevens.map((b) => `${inr(away(b.price))} (${b.pct > 0 ? "+" : ""}${inr(b.pct, 1)}%)`).join(", ") : "None";
+  const item = (label, value, cls = "") => `<div class="stat"><span>${label}</span><b class="${cls}">${value}</b></div>`;
+  return `<div class="summary">
+    <div class="headline"><div><span>Max profit</span><b class="pill gain">${a.max_profit === null ? "Unlimited" : signedMoney(a.max_profit) + pctText(a.max_profit_pct)}</b></div>
+    <div><span>Max loss</span><b class="pill loss">${a.max_loss === null ? "Unlimited" : signedMoney(a.max_loss) + pctText(a.max_loss_pct)}</b></div>
+    <div class="wide"><span>Breakeven at expiry</span><b>${be}</b></div></div>
+    <div class="stats">${item("Risk / reward", a.risk_reward === null ? "NA" : inr(a.risk_reward, 2))}${item("POP", a.pop === null ? "–" : `${inr(a.pop, 0)}%`)}${item("Time value", money(a.time_value))}${item("Intrinsic value", money(a.intrinsic_value))}
+    ${item("Standalone funds", money(a.funds))}${item("Standalone margin", money(a.margin))}${item("Margin on expiry day", money(a.margin_expiry_day))}
+    ${item(`Premium ${a.premium_side}`, money(Math.abs(a.premium)))}${item(`Price ${a.premium_side}`, inr(Math.abs(a.price), 2))}${item("ATM IV", `${inr(a.iv, 2)}%`)}${item("Days to expiry", inr(a.days, 2))}</div>
+    <p class="small muted">Profit and breakevens are on ${esc(a.expiry)}. Margin is an exchange-style estimate (SPAN + exposure) at today's prices; it rises as expiry nears and premiums shrink, and on expiry day by another 2% on sold index options. Funds add the premium received.</p></div>`;
+}
+function payoffChart(el, a) {
+  const c = a.chart, W = 1000, H = 300, L = 70, R = 14, T = 16, B = 30;
+  const xs = c.price, values = [...c.expiry, ...c.today], low = Math.min(0, ...values), high = Math.max(0, ...values), span = high - low || 1;
+  const x = (p) => L + (p - xs[0]) * (W - L - R) / (xs.at(-1) - xs[0]), y = (v) => T + (high - v) * (H - T - B) / span;
+  const path = (vals) => vals.map((v, i) => `${i ? "L" : "M"}${x(xs[i]).toFixed(1)} ${y(v).toFixed(1)}`).join("");
+  const area = (vals) => `${path(vals)}L${x(xs.at(-1))} ${y(0)}L${x(xs[0])} ${y(0)}Z`;
+  const marks = Object.entries(c.sd).map(([k, p]) => p > xs[0] && p < xs.at(-1) ? `<line x1="${x(p)}" x2="${x(p)}" y1="${T}" y2="${H - B}" stroke="var(--line)" stroke-dasharray="4 4"/><text x="${x(p)}" y="${T - 3}" font-size="12" text-anchor="middle" fill="var(--muted)">${Number(k) > 0 ? "+" : ""}${k}SD</text>` : "").join("");
+  const ticks = [high, (high + low) / 2, low].map((t) => `<text x="${L - 8}" y="${y(t) + 4}" font-size="12" text-anchor="end" fill="var(--muted)">${inr(away(t))}</text>`).join("");
+  const xticks = [0, 0.25, 0.5, 0.75, 1].map((f) => { const p = xs[0] + f * (xs.at(-1) - xs[0]); return `<text x="${x(p)}" y="${H - 8}" font-size="12" text-anchor="middle" fill="var(--muted)">${inr(p)}</text>`; }).join("");
+  el.innerHTML = `<div class="chart payoff"><svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Payoff on expiry and today">
+    <defs><clipPath id="above"><rect x="0" y="0" width="${W}" height="${y(0)}"/></clipPath><clipPath id="below"><rect x="0" y="${y(0)}" width="${W}" height="${H}"/></clipPath></defs>
+    <path d="${area(c.expiry)}" fill="var(--gain)" opacity=".18" clip-path="url(#above)"/><path d="${area(c.expiry)}" fill="var(--loss)" opacity=".18" clip-path="url(#below)"/>
+    ${marks}<line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--muted)"/>${ticks}${xticks}
+    <path d="${path(c.expiry)}" fill="none" stroke="var(--gain)" stroke-width="2" vector-effect="non-scaling-stroke"/>
+    <path d="${path(c.today)}" fill="none" stroke="#3b82f6" stroke-width="2" vector-effect="non-scaling-stroke"/>
+    <line x1="${x(a.spot)}" x2="${x(a.spot)}" y1="${T}" y2="${H - B}" stroke="var(--saffron)" stroke-width="1.5"/>
+    <line class="cross" y1="${T}" y2="${H - B}" stroke="var(--ink)" stroke-width="1" visibility="hidden"/></svg><div class="tip"></div>
+    <p class="small legend"><span class="key expiry"></span>On expiry <span class="key today"></span>Today <span class="key spot"></span>Current price ${inr(a.spot, 2)}</p></div>`;
+  const box = $(".chart", el), svg = $("svg", el), cross = $(".cross", el), tip = $(".tip", el);
+  box.addEventListener("pointermove", (event) => {
+    const rect = svg.getBoundingClientRect(), at = (event.clientX - rect.left) * W / rect.width;
+    const p = xs[0] + (at - L) * (xs.at(-1) - xs[0]) / (W - L - R);
+    const i = xs.reduce((best, v, j) => Math.abs(v - p) < Math.abs(xs[best] - p) ? j : best, 0);
+    cross.setAttribute("x1", x(xs[i])); cross.setAttribute("x2", x(xs[i])); cross.setAttribute("visibility", "visible");
+    tip.style.display = "block"; tip.textContent = `${inr(xs[i], 2)}: expiry ${signedMoney(c.expiry[i])}, today ${signedMoney(c.today[i])}`;
+    tip.style.left = `${Math.min(rect.width - 260, Math.max(0, x(xs[i]) * rect.width / W + 8))}px`;
+  });
+  box.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; });
+}
+function paintAnalysis() {
+  const host = $("#analysis");
+  if (!host) return;
+  const a = builder.analysis;
+  if (!a) { host.innerHTML = `<p class="muted">${esc(builder.analysisError || "Add legs to see the analysis.")}</p>`; return; }
+  host.innerHTML = `${builder.analysisError ? `<div class="notice warn">${esc(builder.analysisError)}</div>` : ""}<div class="analysis-grid">${summaryHtml(a)}<div id="payoff"></div></div>`;
+  payoffChart($("#payoff"), a);
+}
+
+/* page */
+function builderSummary() {
+  let net = 0, missing = 0;
+  for (const leg of builder.legs) {
+    const q = leg.row ? builder.quotes[leg.row.key] || {} : {}, fill = leg.side === "BUY" ? q.ask : q.bid;
+    if (!leg.row || !fill) { missing += 1; continue; }
+    net += (leg.side === "BUY" ? -1 : 1) * fill * leg.row.units_per_lot * (Number(leg.lots) || 0);
+  }
+  if (!builder.legs.length) return "";
+  if (missing === builder.legs.length) return "Execution prices: no bid or ask yet.";
+  return `${missing ? "Some legs have no bid or ask yet. " : ""}Executing now fills buys at the ask and sells at the bid: <b class="${tone(net)}">${net >= 0 ? "credit" : "debit"} ₹${inr(Math.abs(net), 2)}</b>`;
+}
+function drawBuilder() {
+  const box = $("#manual-box"), f = builder.file, x = builder.extra;
+  if (!box) return;
+  const label = f?.label || "Broker";
+  const fileLine = f?.ready ? `${esc(label)} instrument file: ${inr(f.rows)} instruments, downloaded ${esc(String(f.downloaded_at).replace("T", " "))}.` : `The ${esc(label)} instrument file is not downloaded yet.`;
+  box.innerHTML = `<section class="panel leg-builder"><div class="row between"><h2 style="margin:0">Strategy builder</h2><button id="legs-close">${icon("x")}Close</button></div>
+  <p class="small muted">Paper trade only. Live prices stream from ${esc(label)} on every tick (<a href="#settings">change broker in Settings</a>). Nothing is sent to your broker.</p>
+  <div class="row" style="margin:8px 0 12px"><span class="small">${fileLine}</span><button id="file-refresh">${icon("refresh-cw")}${f?.ready ? "Refresh instrument file" : "Download instrument file"}</button>${f?.ready ? `<span class="small muted" id="feed-state">${esc(builder.feed)}</span>` : ""}</div>
+  ${builder.quoteError ? `<div class="notice warn">${esc(builder.quoteError)}</div>` : ""}
+  ${f?.ready ? `${readyHtml()}
+  <div class="row between" style="margin-top:14px"><fieldset class="row leg-count"><legend>Number of legs:</legend>${Array.from({ length: MAX_LEGS }, (_, i) => `<label class="check"><input type="radio" name="leg-count" value="${i + 1}" ${builder.legs.length === i + 1 ? "checked" : ""}>${i + 1}</label>`).join("")}</fieldset>
+  <button type="button" id="reset-prices">${icon("refresh-cw")}Reset prices</button></div>
+  <div class="table-wrap"><table class="leg-table"><thead><tr><th>Leg</th><th>Segment</th><th>Symbol</th><th>Type</th><th>Expiry</th><th>Strike</th><th class="num ask">Ask</th><th class="num bid">Bid</th><th>Side</th><th class="num">Lot</th><th>Lots</th><th class="num">Qty</th><th>Token</th><th class="num ltp">LTP</th><th>Price</th><th><span class="sr-only">Remove</span></th></tr></thead>
+  <tbody>${builder.legs.map(legRow).join("")}</tbody></table></div>
+  ${controlsHtml()}
+  <p id="legs-summary" class="small" style="margin:10px 0">${builderSummary()}</p>
+  <div id="analysis"></div>
+  <h3 style="margin-top:18px">Execute</h3>
+  <div class="grid">${[["Name (optional)", "name", "text"], ["Stop loss (₹ loss)", "stop_loss", "number"], ["Target (₹ profit)", "target", "number"], ["Exit time (optional)", "exit_time", "time"], ["Capital (₹, for margin use)", "capital", "number"]].map(([text, key, type]) => `<label class="field">${text}<input data-x="${key}" type="${type}" value="${esc(x[key])}" ${type === "number" ? 'step="any" min="0"' : ""}></label>`).join("")}</div>
+  <div class="row" style="margin-top:12px"><button id="legs-execute" class="primary">${icon("play")}Execute paper trade</button></div><div id="legs-message" style="margin-top:10px"></div>` : ""}</section>`;
+  bindBuilder(box);
+  paintAnalysis();
+  if (f?.ready) saveBuilder();
+}
+function bindBuilder(box) {
+  const f = builder.file, r = builder.ready;
+  $("#legs-close").addEventListener("click", () => { box.innerHTML = ""; closeQuoteStream(); location.hash = "#forward"; });
+  $("#file-refresh").addEventListener("click", async (e) => {
+    const button = e.currentTarget; button.disabled = true; button.textContent = "Downloading";
+    try {
+      const result = await api(`/api/instruments/refresh?${brokerQuery()}`, { method: "POST" });
+      builder.file = result; builder.symbols = {};
+      for (const leg of builder.legs) { leg.contracts = null; leg.row = null; }
+      await startBuilder();
+      toast(`Instrument file updated${result.removed_files ? ". The previous file was deleted" : ""}`);
+    } catch (error) { fail(error); drawBuilder(); }
+  });
+  if (!f?.ready) return;
+  $("#ready-segment").addEventListener("change", async (e) => { r.segment = e.target.value; r.symbol = ""; r.expiry = ""; r.template = null; await readyInstrument().catch(fail); drawBuilder(); streamQuotes(); });
+  $("#ready-symbol").addEventListener("change", async (e) => { r.symbol = e.target.value; r.expiry = ""; await readyInstrument().catch(fail); if (r.template) await applyTemplate(r.template); else { drawBuilder(); streamQuotes(); } });
+  $("#ready-expiry").addEventListener("change", async (e) => { r.expiry = e.target.value; if (r.template) await applyTemplate(r.template); else drawBuilder(); });
+  $$("[data-category]", box).forEach((el) => el.addEventListener("click", () => { r.category = el.dataset.category; drawBuilder(); }));
+  $$("[data-template]", box).forEach((el) => el.addEventListener("click", () => applyTemplate(el.dataset.template)));
+  $$("[data-step]", box).forEach((el) => el.addEventListener("click", () => {
+    // width is split evenly either side of ATM, so it moves two strikes at a time to keep both sides on listed strikes
+    const key = el.dataset.step, dir = Number(el.dataset.dir), step = (r.step || 1) * (key === "width" ? 2 : 1);
+    if (key === "shift") r.shift += dir;
+    else r[key] = Math.max(0, (Number(r[key]) || 0) + dir * step);
+    applyTemplate(r.template);
+  }));
+  $$("[data-step-input]", box).forEach((el) => el.addEventListener("change", () => {
+    const key = el.dataset.stepInput, value = Number(el.value);
+    if (!Number.isFinite(value)) return drawBuilder();
+    r[key] = key === "shift" ? Math.round(value) : Math.max(0, value);
+    applyTemplate(r.template);
+  }));
+  $("#multiplier").addEventListener("change", (e) => {
+    builder.multiplier = Number(e.target.value);
+    for (const leg of builder.legs) leg.lots = Math.max(1, Math.round((leg.baseLots || 1) * builder.multiplier));
+    drawBuilder(); scheduleAnalyse(0);
+  });
+  $("#reset-prices").addEventListener("click", () => { for (const leg of builder.legs) { leg.priceManual = false; leg.price = null; } drawBuilder(); scheduleAnalyse(0); });
+  $$("[name=leg-count]", box).forEach((el) => el.addEventListener("change", async () => {
+    const n = Number(el.value);
+    while (builder.legs.length < n) { const leg = newLeg(builder.legs.at(-1)); builder.legs.push(leg); await loadContracts(leg).catch(fail); }
+    builder.legs.length = n; drawBuilder(); streamQuotes(); scheduleAnalyse();
+  }));
+  $$("[data-remove-leg]", box).forEach((el) => el.addEventListener("click", async () => {
+    builder.legs.splice(Number(el.dataset.removeLeg), 1);
+    if (!builder.legs.length) { const leg = newLeg(); builder.legs.push(leg); await loadContracts(leg).catch(fail); }
+    drawBuilder(); streamQuotes(); scheduleAnalyse();
+  }));
+  $$("[data-l]", box).forEach((el) => el.addEventListener("change", async () => {
+    const leg = builder.legs[Number(el.closest("tr").dataset.leg)], key = el.dataset.l;
+    if (key === "price") { const v = el.value === "" ? null : Number(el.value); leg.price = v; leg.priceManual = v !== null; el.classList.toggle("manual", leg.priceManual); scheduleAnalyse(0); return; }
+    if (key === "lots") { const lots = Math.max(1, Math.round(Number(el.value) || 1)); leg.baseLots = Math.max(1, Math.round(lots / builder.multiplier)); leg.lots = lots; drawBuilder(); scheduleAnalyse(0); return; }
+    if (key === "side") { leg.side = el.value; drawBuilder(); scheduleAnalyse(0); return; }
+    leg.priceManual = false; leg.price = null;
+    if (key === "strike") { leg.strike = Number(el.value); leg.row = leg.contracts.rows.find((row) => row.strike === leg.strike); leg.needsAtm = false; drawBuilder(); streamQuotes(); scheduleAnalyse(); return; }
+    if (key === "segment") {
+      leg.segment = el.value; leg.symbol = ""; leg.expiry = ""; leg.strike = null; leg.contracts = null; leg.row = null;
+      el.disabled = true;
+      await builderSymbols(leg.segment).catch(fail);
+    }
+    if (key === "symbol") { leg.symbol = el.value; leg.expiry = ""; leg.strike = null; }
+    if (key === "type") { leg.type = el.value; }
+    if (key === "expiry") { leg.expiry = el.value; }
+    try { await loadContracts(leg); } catch (error) { fail(error); }
+    drawBuilder(); streamQuotes(); scheduleAnalyse();
+    if (key === "segment") $(`tr[data-leg="${builder.legs.indexOf(leg)}"] [data-l="symbol"]`)?.focus();
+  }));
+  $$("[data-x]", box).forEach((el) => el.addEventListener("input", () => { builder.extra[el.dataset.x] = el.value; saveBuilder(); }));
+  $("#legs-execute").addEventListener("click", async () => {
+    const message = $("#legs-message"), x = builder.extra; message.innerHTML = "";
+    if (builder.legs.some((l) => !l.row)) { message.innerHTML = `<div class="notice stop">Every leg needs an instrument.</div>`; return; }
+    const optional = (v) => v === "" || v === null ? null : Number(v);
+    const body = { broker: builder.broker, legs: builder.legs.map((l) => ({ key: l.row.key, action: l.side, lots: Number(l.lots) })), name: x.name || (builder.ready.template ? `${builder.ready.label} ${builder.legs[0].symbol}` : null), stop_loss: optional(x.stop_loss), target: optional(x.target), exit_time: x.exit_time || null, capital: optional(x.capital) };
+    try { const result = await api("/api/forward/legs", { method: "POST", body }); closeQuoteStream(); location.hash = `#forward/${result.id}`; }
+    catch (error) { message.innerHTML = `<div class="notice stop" role="alert"><strong>Trade not executed</strong>${esc(error.message)}</div>`; }
+  });
+}
+function paintQuotes() {
+  $$("#manual-box tr[data-leg]").forEach((tr) => {
+    const leg = builder.legs[Number(tr.dataset.leg)], q = leg?.row ? builder.quotes[leg.row.key] || {} : {};
+    for (const k of ["ask", "bid", "ltp"]) { const cell = $(`[data-q="${k}"]`, tr); if (cell) cell.textContent = price(q[k]); }
+    const dot = $("span[title]", tr); if (dot) dot.className = q.ltp ? "live" : "muted";
+    const input = $('[data-l="price"]', tr);
+    if (input && leg && !leg.priceManual && document.activeElement !== input && q.ltp !== undefined && q.ltp !== null) input.value = q.ltp;
+  });
+  const summary = $("#legs-summary"); if (summary) summary.innerHTML = builderSummary();
+  const state = $("#feed-state"); if (state) state.textContent = builder.feed;
+  const spot = builder.quotes[builder.ready.underlyingKey]?.ltp, head = $(".ready-head .ltp"); if (head && spot) head.textContent = inr(spot, 2);
+}
+function closeQuoteStream() {
+  builder.analyseAgain = false;
+  if (builder.socket) { builder.socket.onclose = null; builder.socket.close(); builder.socket = null; }
+}
+/* Bid, ask and LTP stream over a websocket: the server pushes every tick of the chosen legs as it arrives. */
+function streamQuotes() {
+  const keys = [...new Set([...builder.legs.flatMap((l) => [l.row?.key, l.contracts?.underlying_key]), builder.ready.underlyingKey, builder.ready.futureKey].filter(Boolean))];
+  const message = JSON.stringify({ broker: builder.broker, keys });
+  if (builder.socket && builder.socket.readyState === 1) { builder.socket.send(message); return; }
+  if (builder.socket && builder.socket.readyState === 0) { builder.socket.pending = message; return; }
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/quotes/live`);
+  builder.socket = socket; socket.pending = message;
+  socket.onopen = () => socket.send(socket.pending);
+  socket.onmessage = async (event) => {
+    if (!$("#manual-box .leg-builder")) { closeQuoteStream(); return; }
+    const d = JSON.parse(event.data);
+    if (d.error) { if (builder.quoteError !== d.error) { builder.quoteError = `Live prices unavailable: ${d.error}`; drawBuilder(); } return; }
+    if (builder.quoteError) { builder.quoteError = ""; drawBuilder(); }
+    builder.quotes = { ...builder.quotes, ...d.quotes };
+    builder.feed = d.feed === "connected" ? "Live feed connected" : d.feed ? `Live feed ${d.feed}` : "";
+    if (builder.ready.waiting && builder.quotes[builder.ready.underlyingKey]?.ltp) { await applyTemplate(builder.ready.waiting); return; }
+    if (builder.legs.some((l) => l.needsAtm && builder.quotes[l.contracts?.underlying_key]?.ltp)) await pickAtm();
+    else paintQuotes();
+    scheduleAnalyse();
+  };
+  socket.onclose = () => { if (builder.socket === socket) { builder.socket = null; if ($("#manual-box .leg-builder")) setTimeout(() => $("#manual-box .leg-builder") && streamQuotes(), 3000); } };
+}
+async function startBuilder() {
+  builder.file = await api(`/api/instruments?${brokerQuery()}`);
+  if (builder.file.ready) {
+    builder.templates ??= await api("/api/readymade");
+    await readyInstrument().catch(fail);
+    if (!builder.legs.length) builder.legs = [newLeg()];
+    for (const leg of builder.legs) await loadContracts(leg).catch(fail);
+  }
+  drawBuilder();
+  if (builder.file.ready) { streamQuotes(); scheduleAnalyse(0); }
+}
+async function pickAtm() {
+  const waiting = builder.legs.filter((l) => l.needsAtm && builder.quotes[l.contracts?.underlying_key]?.ltp);
+  for (const leg of waiting) { leg.strike = null; await loadContracts(leg).catch(() => {}); }
+  drawBuilder(); streamQuotes();
+}
+const BUILDER_KEY = "qt.strategy-builder";
+function saveBuilder() {
+  const r = builder.ready;
+  const saved = {
+    broker: builder.broker, multiplier: builder.multiplier, extra: builder.extra,
+    ready: { segment: r.segment, symbol: r.symbol, expiry: r.expiry, category: r.category, template: r.template, label: r.label, width: r.width, hedge: r.hedge, shift: r.shift, step: r.step, usesWidth: r.usesWidth, usesHedge: r.usesHedge },
+    legs: builder.legs.map((l) => ({ segment: l.segment, symbol: l.symbol, type: l.type, expiry: l.expiry, strike: l.strike, side: l.side, lots: l.lots, baseLots: l.baseLots, price: l.price, priceManual: l.priceManual })),
+  };
+  try { localStorage.setItem(BUILDER_KEY, JSON.stringify(saved)); } catch { /* storage blocked: the builder still works, it just is not restored */ }
+}
+function restoreBuilder(broker) {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(BUILDER_KEY) || "null"); } catch { saved = null; }
+  if (!saved || saved.broker !== broker || !Array.isArray(saved.legs) || !saved.legs.length) return false;
+  builder.multiplier = Number(saved.multiplier) || 1;
+  builder.extra = { ...builder.extra, ...(saved.extra || {}) };
+  Object.assign(builder.ready, saved.ready || {}, { waiting: null });
+  builder.legs = saved.legs.slice(0, MAX_LEGS).map((l) => ({ ...newLeg(l), side: l.side === "SELL" ? "SELL" : "BUY", lots: Math.max(1, Number(l.lots) || 1), baseLots: Number(l.baseLots) || 1, price: l.price ?? null, priceManual: !!l.priceManual }));
+  return true;
+}
+async function legBuilder(selected) {
+  if (builder.broker !== selected) { builder.legs = []; builder.symbols = {}; builder.quotes = {}; closeQuoteStream(); }
+  builder.broker = selected; builder.quoteError = "";
+  if (!builder.legs.length) restoreBuilder(selected);
+  await startBuilder();
+  $("#manual-box").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+/* Settings */
+async function showSettings() {
+  const [s, net] = await Promise.all([api("/api/settings"), api("/api/network")]), r = s.cost_rates;
+  page.innerHTML = `<h1>Settings</h1><p class="lede">Saved on this computer. Broker details are encrypted.</p>
+  <section class="panel"><h2>Broker</h2><div id="broker"></div></section>
+  <section class="panel"><h2>Costs on traded value</h2><div class="table-wrap"><table class="legs-table" style="max-width:560px"><thead><tr><th>Segment</th><th>Buy %</th><th>Sell %</th></tr></thead><tbody>${[["equity_delivery", "Equity delivery"], ["futures", "Futures"], ["options", "Options"]].map(([k, t]) => `<tr><td>${t}</td><td><input aria-label="${t} buy" data-set="${k}.buy" type="number" step="any" min="0" value="${r[k].buy}"></td><td><input aria-label="${t} sell" data-set="${k}.sell" type="number" step="any" min="0" value="${r[k].sell}"></td></tr>`).join("")}</tbody></table></div>
+  <div class="row" style="margin-top:12px"><button class="primary" id="save-costs">${icon("save")}Save costs</button><button id="reset-costs">${icon("rotate-ccw")}Restore default costs</button></div></section>
+  <section class="panel"><h2>Network access</h2><p>Open this address on any device connected to the same network.</p><p><code>${esc(net.url)}</code></p>${net.access_key ? `<p>Access key for other devices: <code>${esc(net.access_key)}</code></p>` : ""}</section>`;
+  brokerBlock($("#broker"));
+  const collect = () => { const out = clone(r); $$("[data-set]").forEach((el) => { const [k, side] = el.dataset.set.split("."); out[k][side] = Number(el.value); }); return out; };
+  $("#save-costs").addEventListener("click", () => api("/api/settings", { method: "PUT", body: { cost_rates: collect() } }).then(() => toast("Costs saved")).catch(fail));
+  $("#reset-costs").addEventListener("click", () => api("/api/settings", { method: "PUT", body: { cost_rates: s.default_cost_rates } }).then(() => { toast("Default costs restored"); showSettings(); }).catch(fail));
+}
+
+/* Routing */
+const NAV_ICONS = { data: "database", backtest: "play", results: "chart-line", code: "code", forward: "activity", settings: "settings" };
+const ROUTES = [["data", "Data", showData], ["backtest", "Backtest", showBacktest], ["results", "Results", showResultsList], ["code", "Code strategies", showCode], ["forward", "Forward test", showForward], ["settings", "Settings", showSettings]];
+$("#nav").innerHTML = ROUTES.map(([id, label]) => `<a href="#${id}" data-route="${id}">${icon(NAV_ICONS[id])}<span>${label}</span></a>`).join("");
+async function route() {
+  clearInterval(timer);
+  if (liveSocket && !location.hash.startsWith(`#forward/${liveSocket.sessionId}`)) { liveSocket.close(); liveSocket = null; }
+  closeQuoteStream();
+  const [name = "backtest", id] = location.hash.slice(1).split("/");
+  const known = ROUTES.find((r) => r[0] === name) || ROUTES[1];
+  $$("#nav a").forEach((a) => a.dataset.route === known[0] ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
+  try {
+    if (name === "results" && id) await showResult(id);
+    else if (name === "forward" && id === "builder") { const broker = await showForward(); if (broker) await legBuilder(broker); }
+    else if (name === "forward" && id) await showSession(id);
+    else await known[2]();
+    page.focus({ preventScroll: true });
+  } catch (error) { page.innerHTML = `<div class="notice stop" role="alert"><strong>This page could not load</strong>${esc(error.message)}</div>`; }
+}
+window.addEventListener("hashchange", route);
+route();

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quant Terminal</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <main class="access">
+    <form class="panel stack" id="access-form">
+      <h1>Quant Terminal</h1>
+      <p class="muted">Enter the access key shown on the computer running this app.</p>
+      <label class="field">Access key<input id="access-key" type="password" autocomplete="current-password" required autofocus></label>
+      <div id="access-error" class="notice stop" role="alert" hidden></div>
+      <button class="primary big" type="submit">Open Quant Terminal</button>
+    </form>
+  </main>
+  <script>
+    document.querySelector("#access-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const box = document.querySelector("#access-error");
+      box.hidden = true;
+      try {
+        const response = await fetch("/api/access", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key: document.querySelector("#access-key").value }) });
+        if (response.ok) { location.replace("/"); return; }
+        box.textContent = (await response.json()).detail;
+      } catch (error) {
+        box.textContent = "The app could not be reached. Check the network connection and try again.";
+      }
+      box.hidden = false;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,266 @@
+{
+  "NIFTY": {
+    "label": "NIFTY",
+    "exchange": "NSE",
+    "segment": "options",
+    "strike_step": 50,
+    "price_scan": 0.0915,
+    "exposure_rate": 0.02,
+    "expiry_day_exposure_rate": 0.02,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        50
+      ],
+      [
+        "2024-05-02",
+        25
+      ],
+      [
+        "2024-12-26",
+        75
+      ],
+      [
+        "2026-01-06",
+        65
+      ]
+    ],
+    "session_open": "09:15",
+    "last_bar": [
+      [
+        "1900-01-01",
+        "15:29"
+      ],
+      [
+        "2026-08-03",
+        "15:39"
+      ]
+    ],
+    "expiry_close": [
+      [
+        "1900-01-01",
+        "15:30"
+      ],
+      [
+        "2026-08-03",
+        "15:40"
+      ]
+    ],
+    "upstox": {
+      "underlying_key": "NSE_INDEX|Nifty 50"
+    },
+    "angelone": {
+      "name": "NIFTY",
+      "spot_exchange": "NSE",
+      "spot_token": "99926000",
+      "option_exchange": "NFO",
+      "option_type": "OPTIDX"
+    }
+  },
+  "SENSEX": {
+    "label": "SENSEX",
+    "exchange": "BSE",
+    "segment": "options",
+    "strike_step": 100,
+    "price_scan": 0.0915,
+    "exposure_rate": 0.02,
+    "expiry_day_exposure_rate": 0.02,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        10
+      ],
+      [
+        "2025-01-07",
+        20
+      ]
+    ],
+    "session_open": "09:15",
+    "last_bar": [
+      [
+        "1900-01-01",
+        "15:29"
+      ],
+      [
+        "2026-08-03",
+        "15:39"
+      ]
+    ],
+    "expiry_close": [
+      [
+        "1900-01-01",
+        "15:30"
+      ],
+      [
+        "2026-08-03",
+        "15:40"
+      ]
+    ],
+    "upstox": {
+      "underlying_key": "BSE_INDEX|SENSEX"
+    },
+    "angelone": {
+      "name": "SENSEX",
+      "spot_exchange": "BSE",
+      "spot_token": "99919000",
+      "option_exchange": "BFO",
+      "option_type": "OPTIDX"
+    }
+  },
+  "CRUDEOIL": {
+    "label": "Crude Oil",
+    "exchange": "MCX",
+    "segment": "options",
+    "strike_step": 50,
+    "price_scan": 0.1,
+    "exposure_rate": 0.01,
+    "expiry_day_exposure_rate": 0.0,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        100
+      ]
+    ],
+    "session_open": "09:00",
+    "session_rule": "mcx",
+    "upstox": {
+      "exchange": "MCX",
+      "underlying_symbol": "CRUDEOIL"
+    },
+    "angelone": {
+      "name": "CRUDEOIL",
+      "option_exchange": "MCX",
+      "option_type": "OPTFUT"
+    }
+  },
+  "NATURALGAS": {
+    "label": "Natural Gas",
+    "exchange": "MCX",
+    "segment": "options",
+    "strike_step": 5,
+    "price_scan": 0.15,
+    "exposure_rate": 0.01,
+    "expiry_day_exposure_rate": 0.0,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        1250
+      ]
+    ],
+    "session_open": "09:00",
+    "session_rule": "mcx",
+    "upstox": {
+      "exchange": "MCX",
+      "underlying_symbol": "NATURALGAS"
+    },
+    "angelone": {
+      "name": "NATURALGAS",
+      "option_exchange": "MCX",
+      "option_type": "OPTFUT"
+    }
+  },
+  "GOLD": {
+    "label": "Gold",
+    "exchange": "MCX",
+    "segment": "options",
+    "strike_step": 100,
+    "price_scan": 0.06,
+    "exposure_rate": 0.01,
+    "expiry_day_exposure_rate": 0.0,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        100
+      ]
+    ],
+    "session_open": "09:00",
+    "session_rule": "mcx",
+    "upstox": {
+      "exchange": "MCX",
+      "underlying_symbol": "GOLD"
+    },
+    "angelone": {
+      "name": "GOLD",
+      "option_exchange": "MCX",
+      "option_type": "OPTFUT"
+    }
+  },
+  "GOLDM": {
+    "label": "Gold Mini",
+    "exchange": "MCX",
+    "segment": "options",
+    "strike_step": 100,
+    "price_scan": 0.06,
+    "exposure_rate": 0.01,
+    "expiry_day_exposure_rate": 0.0,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        10
+      ]
+    ],
+    "session_open": "09:00",
+    "session_rule": "mcx",
+    "upstox": {
+      "exchange": "MCX",
+      "underlying_symbol": "GOLDM"
+    },
+    "angelone": {
+      "name": "GOLDM",
+      "option_exchange": "MCX",
+      "option_type": "OPTFUT"
+    }
+  },
+  "SILVER": {
+    "label": "Silver",
+    "exchange": "MCX",
+    "segment": "options",
+    "strike_step": 250,
+    "price_scan": 0.08,
+    "exposure_rate": 0.01,
+    "expiry_day_exposure_rate": 0.0,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        30
+      ]
+    ],
+    "session_open": "09:00",
+    "session_rule": "mcx",
+    "upstox": {
+      "exchange": "MCX",
+      "underlying_symbol": "SILVER"
+    },
+    "angelone": {
+      "name": "SILVER",
+      "option_exchange": "MCX",
+      "option_type": "OPTFUT"
+    }
+  },
+  "SILVERM": {
+    "label": "Silver Mini",
+    "exchange": "MCX",
+    "segment": "options",
+    "strike_step": 250,
+    "price_scan": 0.08,
+    "exposure_rate": 0.01,
+    "expiry_day_exposure_rate": 0.0,
+    "lot_sizes": [
+      [
+        "1900-01-01",
+        5
+      ]
+    ],
+    "session_open": "09:00",
+    "session_rule": "mcx",
+    "upstox": {
+      "exchange": "MCX",
+      "underlying_symbol": "SILVERM"
+    },
+    "angelone": {
+      "name": "SILVERM",
+      "option_exchange": "MCX",
+      "option_type": "OPTFUT"
+    }
+  }
+}

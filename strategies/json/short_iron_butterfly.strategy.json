@@ -1,0 +1,88 @@
+{
+  "format": "bt-strategy-config",
+  "version": 1,
+  "strategy": {
+    "name": "Short Iron Butterfly",
+    "underlying": "NIFTY",
+    "data_source": "nifty",
+    "tags": [
+      "iron_butterfly"
+    ],
+    "capital": 200000.0,
+    "expiry": {
+      "which": "current_week"
+    },
+    "entry_days": {
+      "calendar_days_before_expiry": 6
+    },
+    "atm_source": "spot",
+    "schedule": [
+      {
+        "start": "09:20",
+        "end": "09:20",
+        "every_min": 1
+      }
+    ],
+    "legs": {
+      "preset": "custom",
+      "list": [
+        {
+          "action": "BUY",
+          "type": "PE",
+          "lots": 1,
+          "strike": {
+            "rule": "atm_points",
+            "points": 200
+          }
+        },
+        {
+          "action": "SELL",
+          "type": "PE",
+          "lots": 1,
+          "strike": {
+            "rule": "atm_points",
+            "points": 0
+          }
+        },
+        {
+          "action": "SELL",
+          "type": "CE",
+          "lots": 1,
+          "strike": {
+            "rule": "atm_points",
+            "points": 0
+          }
+        },
+        {
+          "action": "BUY",
+          "type": "CE",
+          "lots": 1,
+          "strike": {
+            "rule": "atm_points",
+            "points": 200
+          }
+        }
+      ]
+    },
+    "stop": {
+      "mode": "none"
+    },
+    "target": {
+      "mode": "none"
+    },
+    "exit": {
+      "hold": "to_expiry"
+    },
+    "daily_limit": {
+      "max_loss_pct": null
+    },
+    "costs": {
+      "slippage_pct": 0.0,
+      "slippage_min_points": 0.0,
+      "brokerage_per_order": 0.0
+    },
+    "fill_buffer_min": 5,
+    "lots_per_entry": 1,
+    "risk_free_pct": 6.0
+  }
+}
