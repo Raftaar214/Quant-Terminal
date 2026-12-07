@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import math
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -118,8 +118,17 @@ def chain_rows():
     return rows
 
 
+class _Today(date):
+    """The instrument file hides expired contracts; these tests run as on 20 Nov 2026, before the 23 Nov expiry."""
+
+    @classmethod
+    def today(cls):
+        return cls(2026, 11, 20)
+
+
 @pytest.fixture()
-def chain(workspace):
+def chain(workspace, monkeypatch):
+    monkeypatch.setattr(instrument_file, "date", _Today)
     body = gzip.compress(json.dumps(chain_rows()).encode())
     instrument_file.refresh("upstox", transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body)))
 

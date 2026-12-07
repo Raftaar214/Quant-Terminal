@@ -381,7 +381,7 @@ async function showResult(id) {
   const m = job.metrics, line = curves(job.daily);
   const tiles = [["Net P&L", signed(m.total_pnl), tone(m.total_pnl)], ["Return", pct(m.return_pct)], ["CAGR", pct(m.cagr_pct)], ["Max drawdown", signed(m.max_dd), "loss"], ["Sharpe", num(m.sharpe)], ["Sortino", num(m.sortino)], ["Calmar", num(m.calmar)], ["Profit factor", num(m.profit_factor)], ["Trades", inr(m.entries)], ["Trade win rate", pct(m.entry_win_rate)], ["Day win rate", pct(m.day_win_rate)], ["Costs", `₹${inr(m.costs)}`], [m.margin_basis === "estimated" ? "Peak margin used (estimated)" : "Peak margin used", m.peak_margin === null || m.peak_margin === undefined ? "Not set" : `₹${inr(m.peak_margin)}`], ["Peak margin utilised", pct(m.peak_utilisation_pct)], ["Average margin utilised", pct(m.avg_utilisation_pct)]];
   page.innerHTML = `<div class="row between"><div><h1>${esc(job.name)}</h1><p class="lede">${esc(job.date_from)} to ${esc(job.date_to)}, ${job.symbols.map(esc).join(" and ")}</p></div>
-  <div class="row"><a class="button primary" href="/api/backtests/${id}/report.xlsx">${icon("download")}Download Excel report</a>${["trades", "legs", "daily"].map((k) => `<a class="button" href="/api/backtests/${id}/export/${k}.csv">${icon("download")}Download ${k}</a>`).join("")}<button class="danger" id="delete">${icon("trash-2")}Delete</button></div></div>
+  <div class="row"><a class="button primary" href="/api/backtests/${id}/report.html">${icon("download")}Download HTML report</a><a class="button" href="/api/backtests/${id}/report.xlsx">${icon("download")}Download Excel report</a>${["trades", "legs", "daily"].map((k) => `<a class="button" href="/api/backtests/${id}/export/${k}.csv">${icon("download")}Download ${k}</a>`).join("")}<button class="danger" id="delete">${icon("trash-2")}Delete</button></div></div>
   <div class="metrics">${tiles.map(([k, v, c]) => `<div class="metric"><span>${k}</span><b class="${c || ""}">${v}</b></div>`).join("")}</div>
   <section class="panel"><h2>Cumulative net P&amp;L</h2><div id="equity"></div></section><section class="panel"><h2>Drawdown</h2><div id="drawdown"></div></section>
   <section class="panel"><h2>Monthly net P&amp;L</h2><div id="monthly"></div></section>
@@ -426,6 +426,16 @@ async function brokerBlock(host, onChange = () => {}) {
 }
 
 /* Forward test */
+// Running tests are hidden from the list until Alt+I shows them. Hiding only changes the page: the tests keep running.
+const SHOW_LIVE_KEY = "qt.forward.showLive";
+function liveShown() { try { return localStorage.getItem(SHOW_LIVE_KEY) === "1"; } catch { return false; } }
+function drawLiveToggle() { $("#sessions-table")?.classList.toggle("hide-live", !liveShown()); }
+document.addEventListener("keydown", (event) => {
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key.toLowerCase() !== "i") return;
+  event.preventDefault();
+  try { localStorage.setItem(SHOW_LIVE_KEY, liveShown() ? "0" : "1"); } catch { /* storage blocked: nothing to toggle */ }
+  drawLiveToggle();
+});
 let liveSocket = null;
 let liveRetryAt = 0;
 async function showForward() {
@@ -435,7 +445,7 @@ async function showForward() {
   const broker = brokers.brokers.find((b) => b.id === brokers.selected);
   page.innerHTML = `<h1>Forward test</h1><p class="lede">Every live tick is checked against your strategy rules. Fills are simulated and no order is sent to your broker.</p>
   <div id="manual-box"></div>
-  <div class="columns"><div><section class="panel"><div class="row between" style="margin-bottom:12px"><h2 style="margin:0">Strategies</h2><div class="row"><button id="legs-open" class="primary">${icon("list-plus")}Strategy builder</button><button id="manual-open">${icon("plus")}Manual forward test</button></div></div><div id="sessions"></div></section></div>
+  <div class="columns"><div><section class="panel"><div class="row between" style="margin-bottom:12px"><h2 style="margin:0">Strategies</h2><div class="row"><button id="legs-open" class="primary">${icon("list-plus")}Strategy builder</button><button id="algo-open">${icon("zap")}Algo strategies</button><button id="manual-open">${icon("plus")}Manual forward test</button></div></div><div id="sessions"></div></section></div>
   <aside class="aside"><div class="panel stack"><h2>Start a strategy</h2>
   ${select("Strategy", 'id="fw-strategy"', usable[0]?.id, usable.map((s) => [s.id, `${s.name} (${s.id.split(":")[1]})`]))}<div id="fw-symbols" class="row"></div>
   ${broker?.configured ? `<p class="small muted">Live prices from ${esc(broker.label)}. <a href="#settings">Change in Settings</a></p>` : `<div class="notice warn"><strong>Broker not set up</strong><a href="#settings">Save your broker settings</a> to receive live prices.</div>`}
@@ -452,10 +462,12 @@ async function showForward() {
       location.hash = `#forward/${r.id}`;
     } catch (error) { box.innerHTML = `<div class="notice stop" role="alert"><strong>Forward test did not start</strong>${esc(error.message)}</div>`; }
   });
-  $("#sessions").innerHTML = sessions.length ? `<div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Instruments</th><th>Status</th><th class="num">Margin used</th><th class="num">Utilised</th><th class="num">Open</th><th class="num">Closed</th><th class="num">Net P&amp;L</th><th><span class="sr-only">Delete</span></th></tr></thead><tbody>${sessions.map((s) => `<tr class="click" data-session="${s.id}"><td><a href="#forward/${s.id}">${esc(s.strategy || s.name)}</a>${s.strategy_file ? `<div class="small muted">${esc(s.strategy_file)}</div>` : s.manual ? `<div class="small muted">Manual</div>` : ""}</td><td>${s.symbols.map(esc).join(", ")}</td><td>${sessionTag(s.status)}</td><td class="num">${rupees(s.margin_used)}</td><td class="num">${usedPct(s.margin_utilisation)}</td><td class="num">${s.open_positions}</td><td class="num">${s.closed_trades}</td><td class="num ${tone(s.net_pnl)}">${signed(s.net_pnl)}</td><td><button class="danger" data-delete="${s.id}" data-label="${esc(s.strategy || s.name)}" data-live="${["running", "waiting"].includes(s.status) ? 1 : 0}" aria-label="Delete ${esc(s.strategy || s.name)}">${icon("trash-2")}Delete</button></td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">No forward tests yet. Start a saved strategy, or a manual forward test.</p>`;
+  $("#sessions").innerHTML = sessions.length ? `<div class="table-wrap"><table id="sessions-table"><thead><tr><th>Strategy</th><th>Instruments</th><th>Status</th><th class="num">Margin used</th><th class="num">Utilised</th><th class="num">Open</th><th class="num">Closed</th><th class="num">Net P&amp;L</th><th><span class="sr-only">Delete</span></th></tr></thead><tbody>${sessions.map((s) => `<tr class="click${["running", "waiting"].includes(s.status) ? " live-row" : ""}" data-session="${s.id}"><td><a href="#forward/${s.id}">${esc(s.strategy || s.name)}</a>${s.strategy_file ? `<div class="small muted">${esc(s.strategy_file)}</div>` : s.algo_name ? `<div class="small muted">Algo: ${esc(s.algo_name)}</div>` : s.manual ? `<div class="small muted">Manual</div>` : ""}</td><td>${s.symbols.map(esc).join(", ")}</td><td>${sessionTag(s.status)}</td><td class="num">${rupees(s.margin_used)}</td><td class="num">${usedPct(s.margin_utilisation)}</td><td class="num">${s.open_positions}</td><td class="num">${s.closed_trades}</td><td class="num ${tone(s.net_pnl)}">${signed(s.net_pnl)}</td><td><button class="danger" data-delete="${s.id}" data-label="${esc(s.strategy || s.name)}" data-live="${["running", "waiting"].includes(s.status) ? 1 : 0}" aria-label="Delete ${esc(s.strategy || s.name)}">${icon("trash-2")}Delete</button></td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">No forward tests yet. Start a saved strategy, or a manual forward test.</p>`;
+  drawLiveToggle();
   $$("[data-session]").forEach((row) => row.addEventListener("click", () => { location.hash = `#forward/${row.dataset.session}`; }));
   $$("[data-delete]").forEach((button) => button.addEventListener("click", (event) => { event.stopPropagation(); deleteSession(button.dataset.delete, button.dataset.label, button.dataset.live === "1").then((done) => done && showForward()); }));
   $("#manual-open").addEventListener("click", () => manualForm(catalog, brokers, broker));
+  $("#algo-open").addEventListener("click", () => algoForm(brokers, broker).catch(fail));
   $("#legs-open").addEventListener("click", () => { if (location.hash === "#forward/builder") legBuilder(brokers.selected).catch(fail); else location.hash = "#forward/builder"; });
   return brokers.selected;
 }
@@ -510,6 +522,220 @@ async function manualForm(catalog, brokers, broker) {
   draw();
   box.scrollIntoView({ behavior: "smooth", block: "start" });
 }
+/* Algo strategies: option-buying scalper and opening range breakout, every parameter editable */
+const ALGO_KEY = "qt.algo-form";
+const ALGO_SEGMENTS = [["NSE_FO", "NSE F&O"], ["BSE_FO", "BSE F&O"], ["MCX_FO", "MCX"]];
+const ALGO_DEFAULT_SYMBOL = { NSE_FO: "NIFTY", BSE_FO: "SENSEX", MCX_FO: "CRUDEOIL" };
+const algoCatalog = {};
+function algoSaved() { try { return JSON.parse(localStorage.getItem(ALGO_KEY) || "null") || {}; } catch { return {}; } }
+function algoSave(form) { try { localStorage.setItem(ALGO_KEY, JSON.stringify(form)); } catch { /* storage blocked: the form still works */ } }
+async function algoForm(brokers, broker) {
+  const box = $("#manual-box"), saved = algoSaved();
+  const form = { algo: saved.algo || "scalper", segment: saved.segment || "NSE_FO", symbol: saved.symbol || "", name: "", edits: saved.edits || {}, bt: saved.bt || {} };
+  const editKey = () => `${form.algo}:${form.segment}`;
+  const draw = async () => {
+    let symbols = [], fileError = "";
+    try {
+      algoCatalog[form.segment] ??= await api(`/api/algos?segment=${form.segment}`);
+      symbols = (await api(`/api/instruments/symbols?segment=${form.segment}&broker=${encodeURIComponent(brokers.selected)}`)).filter((s) => s.types.includes("CE"));
+    } catch (error) { fileError = error.message; }
+    const list = algoCatalog[form.segment] || [], item = list.find((a) => a.id === form.algo) || list[0];
+    if (!item) { box.innerHTML = `<section class="panel"><div class="notice stop">${esc(fileError || "Algo list did not load")}</div></section>`; return; }
+    if (!symbols.some((s) => s.symbol === form.symbol)) form.symbol = (symbols.find((s) => s.symbol === ALGO_DEFAULT_SYMBOL[form.segment]) || symbols[0])?.symbol || "";
+    // read the edits when needed, not once: a value typed after the form is drawn must be the one that starts the test
+    const value = (p) => { const edits = form.edits[editKey()] || {}; return p.key in edits ? edits[p.key] : p.default; };
+    const field = (p) => {
+      const v = value(p), id = `algo-${p.key}`;
+      if (p.type === "bool") return `<label class="check"><input type="checkbox" data-algo="${p.key}" ${v ? "checked" : ""}>${esc(p.label)}</label>`;
+      if (p.type === "choice") return `<label class="field">${esc(p.label)}<select data-algo="${p.key}">${p.choices.map(([c, label]) => `<option value="${esc(c)}" ${c === v ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></label>`;
+      const type = p.type.endsWith("time") ? "time" : ["dates", "ints"].includes(p.type) ? "text" : "number";
+      const shown = Array.isArray(v) ? v.join(", ") : v ?? "";
+      return `<label class="field" for="${id}">${esc(p.label)}<input id="${id}" data-algo="${p.key}" type="${type}" value="${esc(shown)}" ${type === "number" ? `step="${p.type === "int" ? 1 : "any"}"` : ""} ${p.min !== undefined && type === "number" ? `min="${p.min}"` : ""} ${p.max !== undefined && type === "number" ? `max="${p.max}"` : ""} ${p.type.startsWith("optional") ? 'placeholder="blank"' : ""}></label>`;
+    };
+    const groups = [...new Set(item.params.map((p) => p.group))];
+    const folded = ["Charges", "Guards"];
+    const groupHtml = (g) => `<fieldset class="algo-group"><legend>${esc(g)}</legend><div class="grid">${item.params.filter((p) => p.group === g).map(field).join("")}</div></fieldset>`;
+    box.innerHTML = `<section class="panel"><div class="row between"><h2 style="margin:0">Algo strategies</h2><button id="algo-close">${icon("x")}Close</button></div>
+    <p class="small muted">Paper trade only. Entries buy at the live ask and exits sell at the live bid. No order is sent to your broker. The test runs every trading day until you stop it.</p>
+    <div class="grid">${select("Algo", 'id="algo-pick"', form.algo, list.map((a) => [a.id, a.label]))}${select("Segment", 'id="algo-segment"', form.segment, ALGO_SEGMENTS)}
+    ${symbols.length ? select("Underlying", 'id="algo-symbol"', form.symbol, symbols.map((s) => [s.symbol, `${s.symbol}${s.index ? " (index)" : ""}`])) : ""}
+    <label class="field">Name (optional)<input id="algo-name" type="text" value="${esc(form.name)}" placeholder="${esc(item.label)} ${esc(form.symbol)}"></label></div>
+    ${fileError ? `<div class="notice warn" style="margin-top:10px"><strong>Instrument file needed</strong>${esc(fileError)} <button id="algo-file">${icon("refresh-cw")}Download instrument file</button></div>` : ""}
+    <p class="small" style="margin:10px 0">${esc(item.about)}</p>
+    ${groups.filter((g) => !folded.includes(g)).map(groupHtml).join("")}
+    <details class="algo-more"><summary>Guards and charges</summary>${groups.filter((g) => folded.includes(g)).map(groupHtml).join("")}</details>
+    ${broker?.configured ? `<p class="small muted">Live prices from ${esc(broker.label)}.</p>` : `<div class="notice warn"><strong>Broker not set up</strong><a href="#settings">Save your broker settings</a> to receive live prices.</div>`}
+    <div class="row" style="margin-top:12px"><button id="algo-start" class="primary" ${broker?.configured && form.symbol ? "" : "disabled"}>${icon("play")}Start algo paper test</button><button id="algo-reset">${icon("rotate-ccw")}Reset to defaults</button></div><div id="algo-message" style="margin-top:10px"></div>
+    <fieldset class="algo-group" style="margin-top:16px"><legend>Backtest these settings</legend>
+    <p class="small muted" style="margin:0 0 8px">Runs the same rules on Upstox one-minute history, including expired weekly options. Bid and ask are not in the history, so fills use the candle price and the assumed spread.</p>
+    <div class="row"><label class="field">From<input id="bt-from" type="date" value="${esc(form.bt["bt-from"] || isoDaysAgo(30))}"></label><label class="field">To<input id="bt-to" type="date" value="${esc(form.bt["bt-to"] || isoDaysAgo(0))}"></label>
+    <label class="field">Assumed bid-ask spread (₹)<input id="bt-spread" type="number" step="0.05" min="0" value="${esc(form.bt["bt-spread"] || "0.3")}"></label>
+    <button id="bt-run" ${broker?.configured && form.symbol ? "" : "disabled"}>${icon("chart-line")}Run backtest</button></div><div id="bt-result" style="margin-top:10px"></div></fieldset></section>`;
+    const remember = () => algoSave({ algo: form.algo, segment: form.segment, symbol: form.symbol, edits: form.edits, bt: form.bt });
+    $("#algo-close").addEventListener("click", () => { box.innerHTML = ""; });
+    $("#algo-pick").addEventListener("change", (e) => { form.algo = e.target.value; remember(); draw().catch(fail); });
+    $("#algo-segment").addEventListener("change", (e) => { form.segment = e.target.value; form.symbol = ""; remember(); draw().catch(fail); });
+    $("#algo-symbol")?.addEventListener("change", (e) => { form.symbol = e.target.value; remember(); });
+    $("#algo-name").addEventListener("input", (e) => { form.name = e.target.value; });
+    $("#algo-file")?.addEventListener("click", async () => { try { await api(`/api/instruments/refresh?broker=${encodeURIComponent(brokers.selected)}`, { method: "POST" }); toast("Instrument file downloaded"); draw().catch(fail); } catch (error) { fail(error); } });
+    $$("[data-algo]", box).forEach((el) => el.addEventListener(el.type === "checkbox" || el.tagName === "SELECT" ? "change" : "input", () => {
+      const p = item.params.find((x) => x.key === el.dataset.algo);
+      (form.edits[editKey()] ??= {})[p.key] = el.type === "checkbox" ? el.checked : el.value;
+      remember();
+    }));
+    $("#algo-reset").addEventListener("click", () => { delete form.edits[editKey()]; remember(); draw().catch(fail); });
+    const collect = () => {
+      const params = {};
+      for (const p of item.params) {
+        const v = value(p);
+        if (p.type === "bool") params[p.key] = !!v;
+        else if (["number", "int", "optional_number"].includes(p.type)) params[p.key] = v === "" || v === null || v === undefined ? null : Number(v);
+        else if (["dates", "ints"].includes(p.type)) params[p.key] = Array.isArray(v) ? v : String(v || "");
+        else params[p.key] = v === "" ? null : v;
+      }
+      return params;
+    };
+    ["bt-from", "bt-to", "bt-spread"].forEach((id) => $(`#${id}`).addEventListener("input", (e) => { form.bt[id] = e.target.value; algoSave({ algo: form.algo, segment: form.segment, symbol: form.symbol, edits: form.edits, bt: form.bt }); }));
+    $("#bt-run").addEventListener("click", async () => {
+      const out = $("#bt-result"), button = $("#bt-run");
+      button.disabled = true;
+      const body = { algo: form.algo, segment: form.segment, underlying: form.symbol, params: collect(), broker: brokers.selected,
+        date_from: $("#bt-from").value, date_to: $("#bt-to").value, spread: Number($("#bt-spread").value || 0.3) };
+      try {
+        out.innerHTML = `<div class="notice" role="status"><strong>Backtest running</strong>The first run downloads one-minute history from Upstox (spot, future and the option chain of every weekly expiry) and can take a few minutes. Later runs use the saved history and take seconds.</div>`;
+        out.innerHTML = backtestHtml(await api("/api/algos/backtest", { method: "POST", body }));
+      } catch (error) { out.innerHTML = `<div class="notice stop" role="alert"><strong>Backtest did not run</strong>${esc(error.message)}</div>`; }
+      button.disabled = false;
+    });
+    $("#algo-start").addEventListener("click", async () => {
+      const message = $("#algo-message"); message.innerHTML = "";
+      const params = collect();
+      try { const r = await api("/api/forward/algo", { method: "POST", body: { algo: form.algo, segment: form.segment, underlying: form.symbol, params, name: form.name || null, broker: brokers.selected } }); location.hash = `#forward/${r.id}`; }
+      catch (error) { message.innerHTML = `<div class="notice stop" role="alert"><strong>Algo test did not start</strong>${esc(error.message)}</div>`; }
+    });
+  };
+  await draw();
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+const isoDaysAgo = (n) => { const d = new Date(Date.now() - n * 86400000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+function backtestHtml(r) {
+  const s = r.summary;
+  const tiles = [["Net P&L", signed(s.net), tone(s.net)], ["Trades", inr(s.trades)], ["Days traded", `${s.days_traded} of ${s.days}`], ["Win rate", s.win_rate === null ? "–" : `${s.win_rate}%`],
+    ["Average win", s.avg_win === null ? "–" : `₹${inr(s.avg_win, 2)}`, "profit"], ["Average loss", s.avg_loss === null ? "–" : `₹${inr(s.avg_loss, 2)}`, "loss"], ["Profit factor", s.profit_factor ?? "–"],
+    ["Max drawdown", signed(s.max_drawdown), "loss"], ["Charges", `₹${inr(s.costs, 2)}`], ["Best day", signed(s.best_day), tone(s.best_day)], ["Worst day", signed(s.worst_day), tone(s.worst_day)]];
+  const days = Object.entries(s.daily).sort();
+  const peak = Math.max(1, ...days.map(([, v]) => Math.abs(v)));
+  return `<p class="small">${esc(r.underlying)} ${esc(r.start)} to ${esc(r.end)}, assumed spread ₹${r.assumed_spread}. Data ${r.seconds.data}s (${r.api_calls} downloads), computed in ${r.seconds.compute}s.</p>
+    <div class="metrics">${tiles.map(([k, v, c]) => `<div class="metric"><span>${k}</span><b class="${c || ""}">${v}</b></div>`).join("")}</div>
+    <p class="small">Exits: ${Object.entries(s.reasons).map(([k, v]) => `<span class="tag">${esc(k.replaceAll("_", " "))}: ${v}</span>`).join(" ") || "none"}</p>
+    <details data-keep="bt-days"><summary>Net P&amp;L by day</summary><table class="checks"><tbody>${days.map(([d, v]) => `<tr><td>${esc(d)}</td><td class="num ${tone(v)}" style="width:110px">${signed(v)}</td><td><span class="day-bar ${v >= 0 ? "pass" : "fail"}" style="width:${Math.round(100 * Math.abs(v) / peak)}%"></span></td></tr>`).join("")}</tbody></table></details>
+    <div class="table-wrap"><table><thead><tr><th>Date</th><th>In</th><th>Out</th><th>Option</th><th class="num">Lots</th><th class="num">Entry</th><th class="num">Exit</th><th>Reason</th><th class="num">Charges</th><th class="num">Net</th></tr></thead>
+    <tbody>${r.trades.map((t) => `<tr><td>${esc(t.date)}</td><td>${esc(t.entry_time)}</td><td>${esc(t.exit_time)}</td><td>${esc(t.label)}${t.setup ? `<div class="small muted">${esc(t.setup)}</div>` : t.delta ? `<div class="small muted">delta ${t.delta}</div>` : ""}</td><td class="num">${t.lots}</td><td class="num">${inr(t.entry, 2)}</td><td class="num">${inr(t.exit, 2)}</td><td>${esc(t.reason.replaceAll("_", " "))}</td><td class="num">${inr(t.costs, 2)}</td><td class="num ${tone(t.net)}">${inr(t.net, 2)}</td></tr>`).join("") || `<tr><td colspan="10" class="muted">No trades in this period.</td></tr>`}</tbody></table></div>
+    <details><summary>What one-minute history cannot show</summary><ul class="small">${r.limits.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></details>`;
+}
+
+/* algo session page: live status, live option chain marked green and red, the last scan and the checks behind every trade */
+const mark = (ok) => ok === true ? `<span class="ok-mark pass" title="Passed">✓</span>` : ok === false ? `<span class="ok-mark fail" title="Failed">✗</span>` : `<span class="ok-mark na" title="Not checked">–</span>`;
+const n2 = (v) => v === null || v === undefined ? "–" : inr(v, 2);
+const n0 = (v) => v === null || v === undefined ? "–" : inr(v);
+const timeOf = (iso) => iso ? String(iso).slice(11, 19) : "–";
+function checksHtml(checks) {
+  if (!checks || !checks.length) return `<p class="small muted">No checks yet.</p>`;
+  return `<table class="checks"><tbody>${checks.map((c) => `<tr class="${c.ok === true ? "pass" : c.ok === false ? "fail" : "na"}"><td>${mark(c.ok)}</td><td>${esc(c.name)}</td><td class="num">${esc(c.value ?? "")}</td></tr>`).join("")}</tbody></table>`;
+}
+function liveChainHtml(chain, algo) {
+  if (!chain) return `<p class="muted small">The chain shows while the test is running.</p>`;
+  if (!chain.rows.length) return `<p class="muted small">${esc(chain.note || "Waiting for prices")}</p>`;
+  const side = (c, kind) => {
+    if (!c) return `<td colspan="6"></td>`;
+    const cls = algo === "scalper" ? (c.ok ? "pass" : "fail") : c.itm_pick ? "pick" : "";
+    const failed = Object.entries(c.checks || {}).filter(([, v]) => v === false).map(([k]) => k).join(", ");
+    const tip = algo === "scalper" ? (failed ? `Fails: ${failed}` : "Passes every filter") : c.itm_pick ? "Strike the test buys on this side" : "";
+    const cells = [n0(c.oi), `<span class="${tone(c.oi_change)}">${c.oi_change === null || c.oi_change === undefined ? "–" : (c.oi_change > 0 ? "+" : "") + inr(c.oi_change)}</span>`, `<span class="bid">${n2(c.bid)}</span>`, `<span class="ask">${n2(c.ask)}</span>`, `<b class="ltp">${n2(c.ltp)}</b>`, algo === "scalper" ? (c.delta ?? "–") : n0(c.volume)];
+    const ordered = kind === "CE" ? cells : [...cells].reverse();
+    return ordered.map((v, i) => `<td class="num ${cls}" ${i === (kind === "CE" ? 5 : 0) ? `title="${esc(tip)}"` : ""}>${v}</td>`).join("");
+  };
+  const last = algo === "scalper" ? "Delta" : "Volume";
+  return `<div class="table-wrap"><table class="chain"><thead><tr><th colspan="6" class="ce-head">Calls</th><th></th><th colspan="6" class="pe-head">Puts</th></tr>
+    <tr><th class="num">OI</th><th class="num">OI chg</th><th class="num bid">Bid</th><th class="num ask">Ask</th><th class="num ltp">LTP</th><th class="num">${last}</th><th class="num strike">Strike</th><th class="num">${last}</th><th class="num ltp">LTP</th><th class="num ask">Ask</th><th class="num bid">Bid</th><th class="num">OI chg</th><th class="num">OI</th></tr></thead>
+    <tbody>${chain.rows.map((r) => `<tr class="${r.atm ? "atm" : ""}">${side(r.CE, "CE")}<td class="num strike">${inr(r.strike)}${r.atm ? ` <span class="tag">ATM</span>` : ""}</td>${side(r.PE, "PE")}</tr>`).join("")}</tbody></table></div>
+    <p class="small muted" style="margin:6px 0 0">${chain.rows.length} strikes, ATM ${n0(chain.atm)}, spot ${n2(chain.spot)}, expiry ${esc(chain.expiry)}. ${algo === "scalper" ? "Green: the strike passes every filter now. Red: it fails at least one (hover for which)." : "Highlighted: the strike the test would buy on each side."} Filters: ${esc(chain.filters || "")}. Updates with every tick.</p>`;
+}
+function scanHtml(scan, algo) {
+  if (!scan) return `<p class="muted small">No signal yet today.</p>`;
+  if (algo === "scalper") {
+    const keys = scan.filters.map((f) => f.key);
+    return `<p class="small">${esc(timeOf(scan.time))} ${esc(scan.side)} signal: ${scan.strikes} strikes checked around ATM ${n0(scan.atm)} (spot ${n2(scan.spot)}, forward ${n2(scan.forward)}), ${scan.passed} passed. Risk ₹${inr(scan.risk, 2)}. <b>${esc(scan.result || "")}</b></p>
+    <div class="table-wrap"><table class="scan"><thead><tr><th class="num">Strike</th><th class="num bid">Bid</th><th class="num ask">Ask</th><th class="num">Spread</th><th class="num">Volume</th><th class="num">OI</th><th class="num">Delta</th><th class="num">Lots</th><th class="num">Cost</th><th class="num">Stop pts</th><th class="num">Target pts</th><th class="num">Score</th>${scan.filters.map((f) => `<th class="num" title="${esc(f.label)}">${esc(f.label)}</th>`).join("")}</tr></thead>
+    <tbody>${scan.rows.map((r) => `<tr class="${r.chosen ? "chosen" : r.reason ? "fail-row" : ""}"><td class="num">${inr(r.strike)}${r.atm ? " ATM" : ""}${r.chosen ? ` <span class="tag good">Chosen</span>` : ""}</td><td class="num bid">${n2(r.bid)}</td><td class="num ask">${n2(r.ask)}</td><td class="num">${n2(r.spread)}</td><td class="num">${n0(r.volume)}</td><td class="num">${n0(r.oi)}</td><td class="num">${r.delta ?? "–"}</td><td class="num">${r.lots ?? "–"}</td><td class="num">${r.cost === null ? "–" : "₹" + inr(r.cost)}</td><td class="num">${n2(r.stop_points)}</td><td class="num">${n2(r.target_points)}</td><td class="num">${r.score ?? "–"}</td>${keys.map((k) => `<td class="num ${r.checks[k] === true ? "pass" : r.checks[k] === false ? "fail" : ""}">${mark(r.checks[k] ?? null)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  }
+  const s = scan.setup || {}, o = scan.option || {};
+  return `<p class="small">${esc(timeOf(scan.time))} ${esc(s.side || "")} ${esc(s.kind || "")} at ${esc(s.candle || "")}: <b>${esc(scan.result || "")}</b></p>
+    <div class="analysis-cols"><div>${checksHtml(scan.checks)}</div><div class="small">
+    <div>Option: <b>${esc(o.label || "–")}</b>, bid ${n2(o.bid)} / ask ${n2(o.ask)}, IV ${o.iv ?? "–"}%, delta ${o.delta ?? "–"}</div>
+    <div>PCR ${scan.pcr ?? "–"} (put OI ${n0(scan.pe_oi)}, call OI ${n0(scan.ce_oi)})</div>
+    <div>OI added near ATM: calls ${n0(scan.ce_oi_added)}, puts ${n0(scan.pe_oi_added)}</div>
+    <div>Highest call OI ${n0(scan.call_wall)} (resistance), highest put OI ${n0(scan.put_wall)} (support)</div>
+    <div>Underlying ${n2(s.ref)}, stop ${n2(s.stop_ref)}, target ${n2(s.target_ref)}, risk ${n2(s.risk_points)} points</div></div></div>
+    ${scan.rows?.length ? `<details data-keep="scan-oi"><summary>Open interest of the ${scan.rows.length} strikes read</summary><div class="table-wrap"><table class="chain"><thead><tr><th class="num">Call OI</th><th class="num">Call OI chg</th><th class="num strike">Strike</th><th class="num">Put OI chg</th><th class="num">Put OI</th></tr></thead><tbody>${scan.rows.map((r) => `<tr class="${r.atm ? "atm" : ""}"><td class="num">${n0(r.CE?.oi)}</td><td class="num ${tone(r.CE?.oi_change)}">${n0(r.CE?.oi_change)}</td><td class="num strike">${inr(r.strike)}</td><td class="num ${tone(r.PE?.oi_change)}">${n0(r.PE?.oi_change)}</td><td class="num">${n0(r.PE?.oi)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}`;
+}
+const MACHINE_TONE = { OPEN: "good", IDLE: "", COOLDOWN: "warn", HALTED: "bad" };
+function algoLiveHtml(v, live) {
+  const d = { ...v, ...(live || {}) }, ind = d.ind || {}, plan = d.exit_plan;
+  const items = [["State", `<span class="tag ${MACHINE_TONE[d.machine] || ""}">${esc(d.machine)}</span>`], [`${esc(v.underlying)} spot`, `<b class="ltp">${n2(d.spot)}</b>`],
+    ["Signal price", n2(d.ref)], ["Trades today", `${d.trades} of ${v.max_trades}`], ["Realized today", `<span class="${tone(d.realized_today)}">${signed(d.realized_today)}</span>`],
+    ["Daily loss limit", `₹${inr(v.daily_loss)}`], ["VWAP", n2(ind.vwap)], ["Candles", n0(ind.candles)]];
+  if (v.algo === "scalper") items.push(["EMA fast / slow", `${n2(ind.ema_fast)} / ${n2(ind.ema_slow)}`], ["5-candle high / low", `${n2(ind.high)} / ${n2(ind.low)} (${n2(ind.width)})`], ["Risk next trade", v.next_risk === undefined ? "–" : `₹${inr(v.next_risk, 2)}`]);
+  if (d.forming) items.push(["Forming candle", `${esc(d.forming.t)} O ${n2(d.forming.o)} H ${n2(d.forming.h)} L ${n2(d.forming.l)} C ${n2(d.forming.c)}`]);
+  if (plan) items.push(["Exit plan", plan.mode === "premium" ? `stop ${n2(plan.stop)}, target ${n2(plan.target)}, exit by ${timeOf(plan.deadline)}` : `stop ${n2(plan.stop_ref)}${plan.trailed ? " (at entry)" : ""}, target ${n2(plan.target_ref)}${plan.premium_stop ? `, premium stop ${n2(plan.premium_stop)}` : ""}${plan.profit_price ? `, book profit at option ${n2(plan.profit_price)}` : ""}${plan.loss_cap_price ? `, loss cap at ${n2(plan.loss_cap_price)}` : ""}${plan.lock_price ? (plan.locked ? `, profit locked: sells at option ${n2(plan.lock_price)}` : ", profit lock waiting") : ""}`]);
+  return `<div class="stats-grid">${items.map(([k, val]) => `<div><span>${k}</span><b>${val}</b></div>`).join("")}</div>${d.halted ? `<div class="notice warn" style="margin-top:10px">${esc(d.halted)}</div>` : ""}<p class="small muted" style="margin:6px 0 0">Last tick ${esc(timeOf(d.last_tick))}. Updates with every tick.</p>`;
+}
+function orbHtml(orb) {
+  if (!orb) return "";
+  const phase = { watch: "Watching for a breakout", broken: "Broken, waiting for a retest", retest: "Retesting, waiting for a bounce", done: "Traded", missed: "Setup dropped" };
+  return `<section class="panel"><h2>Opening range ${esc(orb.start)}-${esc(orb.end)}</h2>
+    <div class="stats-grid"><div><span>High</span><b>${n2(orb.high)}</b></div><div><span>Low</span><b>${n2(orb.low)}</b></div><div><span>Width</span><b>${orb.width === undefined || orb.width === null ? "–" : `${n2(orb.width)} (${orb.width_pct}%)`}</b></div><div><span>Status</span><b>${!orb.ready ? "Building the range" : orb.valid ? `<span class="tag good">Valid</span>` : `<span class="tag bad">No trades</span>`}</b></div></div>
+    ${orb.why ? `<div class="notice warn" style="margin-top:10px">${esc(orb.why)}</div>` : ""}
+    <div class="analysis-cols">${["CE", "PE"].map((k) => { const s = orb.sides[k]; return `<div><h3>${k === "CE" ? "Upside: buy call" : "Downside: buy put"}${s.level !== null && s.level !== undefined ? ` at ${n2(s.level)}` : ""}</h3><p class="small"><b>${esc(phase[s.phase] || s.phase)}</b>${s.pivot ? `, retest ${n2(s.pivot)}` : ""}${s.trigger ? `, entry above ${n2(s.trigger)}` : ""}${s.weak ? `, ${s.weak} weak break(s) ignored` : ""}</p>${s.checks?.length ? `<p class="small muted" style="margin:0">Breakout checks (false-breakout filters):</p>${checksHtml(s.checks)}` : ""}</div>`; }).join("")}</div>
+    ${orb.false_breaks?.length ? `<p class="small"><b>False breakouts today:</b> ${orb.false_breaks.map((f) => `${esc(f.side)} ${n2(f.level)} at ${esc(f.at)} (closed back at ${n2(f.close)})`).join("; ")}</p>` : ""}</section>`;
+}
+function motherHtml(mo) {
+  if (!mo) return "";
+  const label = { waiting: "Waiting for the break", traded: "Traded", weak: "Weak breakout", cancelled: "Cancelled", expired: "Expired", missed: "Missed", skipped: "Skipped" };
+  const toneOf = { waiting: "warn", traded: "good", cancelled: "bad", missed: "bad" };
+  const last = mo.last_bar;
+  return `<section class="panel"><h2>Mother candle setups</h2><p class="small muted" style="margin:0 0 8px">${esc(mo.rules)}</p>
+    <div class="stats-grid"><div><span>Candles today</span><b>${n0(mo.bars)}</b></div><div><span>Last candle</span><b>${last ? `${esc(last.t)} O ${n2(last.o)} H ${n2(last.h)} L ${n2(last.l)} C ${n2(last.c)}` : "–"}</b></div><div><span>Average candle</span><b>${n2(mo.average)}</b></div></div>
+    ${mo.setups.length ? `<div class="table-wrap"><table><thead><tr><th>Breakout candle</th><th>Side</th><th>Mother candle</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Size</th><th class="num">× average</th><th>Status</th></tr></thead><tbody>${[...mo.setups].reverse().map((s) => `<tr><td>${esc(s.t)} (candle ${s.number})</td><td>${s.side === "CE" ? "Buy call" : "Buy put"}</td><td>${esc(s.mother_t)} ${n2(s.mother_low)}-${n2(s.mother_high)}</td><td class="num">${s.side === "CE" ? "above" : "below"} ${n2(s.level)}</td><td class="num">${n2(s.stop)}</td><td class="num">${s.span_pct}%</td><td class="num">${s.atr_x ?? "–"}</td><td><span class="tag ${toneOf[s.status] || ""}">${esc(label[s.status] || s.status)}</span>${s.why ? `<div class="small muted">${esc(s.why)}</div>` : ""}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted small">No setup yet today.</p>`}</section>`;
+}
+function algoSectionsHtml(s) {
+  const v = s.algo;
+  if (!v) return "";
+  const running = ["running", "waiting"].includes(s.status);
+  const pr = v.params || {};
+  const exitForm = running && v.algo !== "scalper" ? `<div class="row" style="margin-top:12px;align-items:flex-end">
+      <label class="field inline">Book profit at (₹ after charges, 0 = off)<input id="algo-profit" type="number" min="0" step="50" value="${esc(pr.profit_book ?? 0)}" style="width:110px"></label>
+      <label class="field inline">Profit lock starts at (₹, 0 = off)<input id="algo-lock-at" type="number" min="0" step="100" value="${esc(pr.profit_lock_at ?? 0)}" style="width:110px"></label>
+      <label class="field inline">Lock then sells at (₹, 0 = breakeven)<input id="algo-lock-keep" type="number" min="0" step="100" value="${esc(pr.profit_lock_keep ?? 0)}" style="width:110px"></label>
+      <label class="field inline">Max loss per trade (₹, 0 = off)<input id="algo-cap" type="number" min="0" step="50" value="${esc(pr.loss_cap ?? 0)}" style="width:110px"></label>
+      <label class="field inline">Daily loss limit (₹)<input id="algo-daily" type="number" min="1" step="100" value="${esc(pr.daily_loss ?? "")}" style="width:110px"></label>
+      <button id="algo-save">${icon("save")}Save exit settings</button><span id="algo-save-note" class="small muted"></span></div>` : "";
+  return `<section class="panel"><div class="row between"><h2 style="margin:0">${esc(v.label)}: ${esc(v.underlying)} ${v.expiry ? `<span class="small muted">expiry ${esc(v.expiry)}${v.dte !== null && v.dte !== undefined ? `, ${v.dte === 0 ? "expiry day" : `${v.dte} day${v.dte === 1 ? "" : "s"} to expiry`}` : ""}</span>` : ""}</h2>${running ? `<div class="row">${s.open.length ? `<button class="primary" id="algo-squareoff">${icon("square")}Square off now</button>` : ""}<button class="danger" id="algo-halt">${icon("square")}Kill switch: close and stop entries today</button></div>` : ""}</div>${exitForm}<div id="algo-live">${algoLiveHtml(v, null)}</div>${v.backfill ? `<p class="small muted" style="margin:6px 0 0">Started late: ${v.backfill.count} one-minute candles ${esc(v.backfill.first)}-${esc(v.backfill.last)} of today were loaded from the broker${v.algo === "mother" ? ", so setups are found from the whole day's candles" : v.algo === "orb" ? ", so the opening range and VWAP cover the whole day" : ", so VWAP and the EMAs cover the whole day"}.</p>` : ""}</section>
+    ${orbHtml(v.orb)}${motherHtml(v.mother)}
+    ${v.algo === "scalper" && v.signal ? `<section class="panel"><h2>Last signal</h2>${checksHtml(v.signal.checks)}</section>` : ""}
+    <section class="panel"><h2>Live option chain</h2><div id="algo-chain">${liveChainHtml(s.chain, v.algo)}</div></section>
+    <section class="panel"><h2>Last strike scan</h2>${scanHtml(v.scan, v.algo)}</section>`;
+}
+function closedTradesHtml(s) {
+  if (!s.closed.length) return `<p class="muted">No closed trades yet.</p>`;
+  const legLine = (l) => { const qty = l.qty; return `<div>${esc(l.action)} ${esc(l.label || `${l.strike}${l.type}`)} <span class="muted">× ${inr(qty)}</span></div>`; };
+  return `<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Entered</th><th>Exited</th><th>Leg (strike)</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Leg P&amp;L</th><th>Reason</th><th class="num">Costs</th><th class="num">Net</th></tr></thead><tbody>${s.closed.map((t, i) => `<tr><td>${esc(t.symbol)}</td><td>${esc(t.fill_ts.replace("T", " "))}</td><td>${esc(t.exit_ts.replace("T", " "))}</td>
+    <td>${t.legs.map(legLine).join("")}</td><td class="num">${t.legs.map((l) => `<div>${n2(l.entry)}</div>`).join("")}</td><td class="num">${t.legs.map((l) => `<div>${n2(l.exit)}</div>`).join("")}</td><td class="num">${t.legs.map((l) => `<div class="${tone(l.pnl)}">${n2(l.pnl)}</div>`).join("")}</td>
+    <td>${esc(t.exit_reason.replaceAll("_", " "))}</td><td class="num">${inr(t.costs, 2)}</td><td class="num ${tone(t.net_pnl)}">${inr(t.net_pnl, 2)}</td></tr>
+    ${t.analysis ? `<tr class="detail-row"><td colspan="10"><details data-keep="trade-${t.id}-${i}"><summary>Why this trade: signal, filters and the strikes checked at entry</summary>${t.analysis.signal ? checksHtml(t.analysis.signal.checks) : ""}${t.analysis.breakout?.length ? `<p class="small muted" style="margin:6px 0 0">Breakout checks</p>${checksHtml(t.analysis.breakout)}` : ""}${scanHtml(t.analysis.scan, s.algo?.algo || (t.analysis.signal ? "scalper" : "orb"))}${t.exit_plan ? `<p class="small">Exit plan: ${t.exit_plan.mode === "premium" ? `stop ${n2(t.exit_plan.stop)}, target ${n2(t.exit_plan.target)}` : `stop ${n2(t.exit_plan.stop_ref)}, target ${n2(t.exit_plan.target_ref)}`}</p>` : ""}</details></td></tr>` : ""}`).join("")}</tbody></table></div>`;
+}
+
 const rupees = (v) => v === null || v === undefined ? "Not set" : `₹${inr(v)}`;
 const usedPct = (v) => v === null || v === undefined ? "Not set" : `${inr(v, 1)}%`;
 function drawMargin(d) {
@@ -533,6 +759,8 @@ function connectLive(id) {
     const net = $("#net-pnl");
     if (net) { net.textContent = signed(d.net_pnl); net.className = tone(d.net_pnl); }
     drawMargin(d);
+    if (d.chain !== undefined) { const box = $("#algo-chain"); if (box) box.innerHTML = liveChainHtml(d.chain, page.dataset.algo); }
+    if (d.algo_live && page.algoView) { const box = $("#algo-live"); if (box) box.innerHTML = algoLiveHtml(page.algoView, d.algo_live); }
     for (const [key, [bid, ask]] of Object.entries(d.depth || {})) {
       const b = $(`[data-bid="${key}"]`), a = $(`[data-ask="${key}"]`);
       if (b) b.textContent = bid === null || bid === undefined ? "–" : inr(bid, 2);
@@ -553,24 +781,53 @@ async function showSession(id) {
   const s = await api(`/api/forward/${id}`);
   if (location.hash !== `#forward/${id}`) return;
   const legs = (p) => p.legs.map((l) => `${l.action[0]} ${l.label || `${l.strike}${l.type}`}`).join(" | ");
+  const canClose = ["running", "waiting"].includes(s.status);
   const openRows = s.open.flatMap((p) => p.legs.map((l, i) => [l, i]).filter(([l]) => l.exit === undefined).map(([l, i]) => {
     const key = `${p.id}-${i}`, v = (l.action === "BUY" ? 1 : -1) * (l.last - l.entry) * l.qty;
-    return `<tr><td>${esc(p.symbol)}</td><td>${esc(p.expiry)}</td><td>${esc(l.action)} ${esc(l.label || `${l.strike}${l.type}`)}${l.lots ? `<div class="small muted">${inr(l.lots)} lot</div>` : ""}</td><td class="num">${inr(l.qty)}</td><td class="num">${inr(l.entry, 2)}</td><td class="num bid" data-bid="${key}">–</td><td class="num ask" data-ask="${key}">–</td><td class="num ltp" data-ltp="${key}">${inr(l.last, 2)}</td><td class="num ${tone(v)}" data-pnl="${key}">${inr(v, 2)}</td></tr>`;
+    return `<tr><td>${esc(p.symbol)}</td><td>${esc(p.expiry)}</td><td>${esc(l.action)} ${esc(l.label || `${l.strike}${l.type}`)}${l.lots ? `<div class="small muted">${inr(l.lots)} lot</div>` : ""}</td><td class="num">${inr(l.qty)}</td><td class="num">${inr(l.entry, 2)}</td><td class="num bid" data-bid="${key}">–</td><td class="num ask" data-ask="${key}">–</td><td class="num ltp" data-ltp="${key}">${inr(l.last, 2)}</td><td class="num ${tone(v)}" data-pnl="${key}">${inr(v, 2)}</td>${canClose ? `<td class="num"><button class="sq-leg" data-sqleg="${key}" data-name="${esc(`${l.action} ${l.label || `${l.strike}${l.type}`}`)}" data-side="${l.action === "BUY" ? "bid" : "ask"}">${icon("square")}Square off</button></td>` : ""}</tr>`;
   })).join("");
   page.dataset.shape = s.shape || "";
-  page.innerHTML = `<div class="row between"><div><h1>${esc(s.strategy || s.name)}</h1><p class="lede">${s.strategy_file ? `Strategy file ${esc(s.strategy_file)}. ` : s.manual ? "Manual strategy. " : ""}Instruments: ${s.symbols.map(esc).join(", ")}</p></div><div class="row">${sessionTag(s.status)}<a class="button" href="/api/forward/${id}/report.xlsx">${icon("download")}Download Excel report</a>${["running", "waiting", "error"].includes(s.status) ? `<button class="danger" id="stop">${icon("square")}Stop test</button>` : ""}<button class="danger" id="delete-session">${icon("trash-2")}Delete</button><a href="#forward">All strategies</a></div></div>
+  page.dataset.algo = s.algo?.algo || "";
+  page.algoView = s.algo || null;
+  const keptOpen = new Set($$("details[data-keep]").filter((d) => d.open).map((d) => d.dataset.keep));
+  page.innerHTML = `<div class="row between"><div><h1>${esc(s.strategy || s.name)}</h1><p class="lede">${s.strategy_file ? `Strategy file ${esc(s.strategy_file)}. ` : s.manual ? "Manual strategy. " : ""}Instruments: ${s.symbols.map(esc).join(", ")}</p></div><div class="row">${sessionTag(s.status)}<a class="button" href="/api/forward/${id}/report.html">${icon("download")}Download HTML report</a><a class="button" href="/api/forward/${id}/report.xlsx">${icon("download")}Download Excel report</a>${["running", "waiting", "error"].includes(s.status) ? `<button class="danger" id="stop">${icon("square")}Stop test</button>` : ""}<button class="danger" id="delete-session">${icon("trash-2")}Delete</button><a href="#forward">All strategies</a></div></div>
   ${s.message ? `<div class="notice warn" role="status">${esc(s.message)}</div>` : ""}
   <div class="metrics"><div class="metric"><span>Net P&amp;L</span><b id="net-pnl" class="${tone(s.net_pnl)}">${signed(s.net_pnl)}</b></div><div class="metric"><span>Margin allocated</span><b id="margin-allocated">${rupees(s.margin_allocated)}</b></div><div class="metric"><span>Margin used${s.margin_basis === "estimated" ? " (estimated)" : ""}</span><b id="margin-used">${rupees(s.margin_used)}</b></div><div class="metric"><span>Margin utilised${s.margin_basis === "estimated" ? " (estimated)" : ""}</span><b id="margin-util">${usedPct(s.margin_utilisation)}</b></div><div class="metric"><span>Open positions</span><b>${s.open_positions}</b></div><div class="metric"><span>Closed trades</span><b>${s.closed_trades}</b></div></div>
-  ${s.margin_basis === "estimated" ? `<p class="small muted">This strategy sets no margin, so margin used is estimated like exchange margin. It is the largest loss of the position for any price within the instrument's price_scan of today's level (9.15% for NIFTY and SENSEX), at today's prices, plus 2% exposure margin on every sold option and another 2% on its expiry day, and bought options count their premium. Rates are in config/instruments.json. Your broker's figure can differ slightly.</p>` : ""}
-  <section class="panel"><h2>Open positions</h2>${openRows ? `<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Expiry</th><th>Leg</th><th class="num">Qty</th><th class="num">Entry</th><th class="num bid">Bid</th><th class="num ask">Ask</th><th class="num ltp">LTP</th><th class="num">P&amp;L</th></tr></thead><tbody>${openRows}</tbody></table></div><p id="depth-note" class="small muted" style="margin:8px 0 0">${["running", "waiting"].includes(s.status) ? "Bid and ask load from the broker every 1.5 seconds." : "Bid and ask show while the test is running."}</p>` : `<p class="muted">No open positions.</p>`}</section>
+  ${s.kind === "algo" ? `<p class="small muted">The algo only buys options, so margin used is the premium paid for the open position. Margin allocated is the capital you set.</p>` : s.margin_basis === "estimated" ? `<p class="small muted">This strategy sets no margin, so margin used is estimated like exchange margin. It is the largest loss of the position for any price within the instrument's price_scan of today's level (9.15% for NIFTY and SENSEX), at today's prices, plus 2% exposure margin on every sold option and another 2% on its expiry day, and bought options count their premium. Rates are in config/instruments.json. Your broker's figure can differ slightly.</p>` : ""}
+  <section class="panel"><h2>Open positions</h2>${openRows ? `<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Expiry</th><th>Leg</th><th class="num">Qty</th><th class="num">Entry</th><th class="num bid">Bid</th><th class="num ask">Ask</th><th class="num ltp">LTP</th><th class="num">P&amp;L</th>${canClose ? '<th class="num"><span class="sr-only">Square off</span></th>' : ""}</tr></thead><tbody>${openRows}</tbody></table></div><p id="depth-note" class="small muted" style="margin:8px 0 0">${["running", "waiting"].includes(s.status) ? "Bid and ask load from the broker every 1.5 seconds." : "Bid and ask show while the test is running."}</p>` : `<p class="muted">No open positions.</p>`}</section>
+  ${algoSectionsHtml(s)}
   ${(s.pending_legs || []).length ? `<section class="panel"><h2>Waiting to fill</h2><p class="small muted">These legs execute together once every leg's market is trading. Each fills at its first live price.</p><div class="table-wrap"><table><thead><tr><th>Leg</th><th>Side</th><th class="num">Lots</th><th class="num">Qty</th><th>Status</th></tr></thead><tbody>${s.pending_legs.map((l) => `<tr><td>${esc(l.label || `${l.strike}${l.type}`)}</td><td>${esc(l.action)}</td><td class="num">${l.lots ?? ""}</td><td class="num">${inr(l.qty)}</td><td>${l.entry !== undefined ? `Filled at ${inr(l.entry, 2)}` : "Waiting"}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
-  <section class="panel"><h2>Closed trades</h2>${s.closed.length ? `<div class="table-wrap"><table><thead><tr><th>Symbol</th><th>Entered</th><th>Exited</th><th>Legs</th><th>Reason</th><th class="num">Costs</th><th class="num">Net</th></tr></thead><tbody>${s.closed.map((t) => `<tr><td>${esc(t.symbol)}</td><td>${esc(t.fill_ts.replace("T", " "))}</td><td>${esc(t.exit_ts.replace("T", " "))}</td><td>${esc(legs(t))}</td><td>${esc(t.exit_reason.replaceAll("_", " "))}</td><td class="num">${inr(t.costs, 2)}</td><td class="num ${tone(t.net_pnl)}">${inr(t.net_pnl, 2)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">No closed trades yet.</p>`}</section>
+  <section class="panel"><h2>Closed trades</h2>${closedTradesHtml(s)}</section>
   <section class="panel"><h2>Activity</h2><div class="table-wrap"><table><tbody>${s.events.map((e) => `<tr><td class="muted" style="white-space:nowrap">${esc(e.ts.replace("T", " "))}</td><td>${esc(e.text)}</td></tr>`).join("")}</tbody></table></div></section>`;
+  $$("details[data-keep]").forEach((d) => { if (keptOpen.has(d.dataset.keep)) d.open = true; });
+  $$("[data-sqleg]").forEach((button) => button.addEventListener("click", async () => {
+    const { sqleg, name, side } = button.dataset;
+    if (!confirm(`Square off ${name} now at the ${side}? The rest of the position and the test keep running.`)) return;
+    button.disabled = true;
+    try {
+      const done = await api(`/api/forward/${id}/legs/${sqleg}/squareoff`, { method: "POST" });
+      toast(`${name} squared off at ${inr(done.exit, 2)} (${done.at === "ltp" ? "last price" : done.at})`);
+    } catch (error) { fail(error); }
+    showSession(id).catch(fail);
+  }));
+  $("#algo-squareoff")?.addEventListener("click", async () => {
+    if (!confirm("Sell the open position at the bid now? The test keeps running and can take its next trade.")) return;
+    try { await api(`/api/forward/${id}/squareoff`, { method: "POST" }); toast("Position squared off"); } catch (error) { fail(error); }
+    showSession(id).catch(fail);
+  });
+  $("#algo-save")?.addEventListener("click", async () => {
+    const note = $("#algo-save-note");
+    const body = { params: { profit_book: Number($("#algo-profit").value || 0), profit_lock_at: Number($("#algo-lock-at").value || 0), profit_lock_keep: Number($("#algo-lock-keep").value || 0), loss_cap: Number($("#algo-cap").value || 0), daily_loss: Number($("#algo-daily").value) } };
+    try { await api(`/api/forward/${id}/params`, { method: "PUT", body }); note.textContent = "Saved. It applies to the open position at once."; showSession(id).catch(fail); }
+    catch (error) { note.textContent = ""; fail(error); }
+  });
+  $("#algo-halt")?.addEventListener("click", async () => { if (confirm("Close the open paper position at the bid and take no more entries today?")) { await api(`/api/forward/${id}/halt`, { method: "POST" }).catch(fail); showSession(id).catch(fail); } });
   $("#delete-session").addEventListener("click", async () => { if (await deleteSession(id, s.strategy || s.name, ["running", "waiting"].includes(s.status))) { if (liveSocket) liveSocket.close(); location.hash = "#forward"; } });
   $("#stop")?.addEventListener("click", async () => { if (confirm("Stop this test and close its paper positions?")) { await api(`/api/forward/${id}/stop`, { method: "POST" }).catch(fail); showSession(id); } });
   if (["running", "waiting"].includes(s.status)) {
     connectLive(id);
-    repeat(() => showSession(id).catch(fail), liveSocket && liveSocket.readyState === 1 ? 5000 : 1500);
+    // prices arrive on the websocket with every tick; this reload is only a fallback (and for algo pages, rare, so open details stay open)
+    repeat(() => showSession(id).catch(fail), liveSocket && liveSocket.readyState === 1 ? (s.algo ? 30000 : 5000) : 1500);
   } else { clearInterval(timer); if (liveSocket) liveSocket.close(); }
 }
 

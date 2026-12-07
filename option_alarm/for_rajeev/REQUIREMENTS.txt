@@ -1,0 +1,29 @@
+NIFTY OPTION ALARM - WHAT RAJEEV'S PC NEEDS
+
+TO RUN OptionAlarm.exe (normal way)
+- Windows 10 or 11, 64-bit.
+- Internet (it reads prices from Upstox: api.upstox.com).
+- Speakers or headphones, with the sound on (the alarm beeps).
+- The PC clock set automatically (Settings > Time & language > Date & time > "Set time automatically" ON).
+- About 30 MB of disk space.
+- PYTHON IS NOT NEEDED. Nothing to install. The exe has everything inside it.
+- The folder must keep these files together:
+    OptionAlarm.exe
+    upstox_token.txt      (the Upstox market-data token, read-only, valid till 13 May 2027)
+- First start only: Windows may say "Windows protected your PC" (the exe is not signed by a publisher).
+  Click "More info" then "Run anyway". If antivirus blocks it, allow OptionAlarm.exe.
+
+ONLY IF THE EXE IS BLOCKED AND CANNOT BE ALLOWED (backup way, with Python)
+- Install Python 3.10 or newer, 64-bit, from python.org.
+  In the installer keep "tcl/tk and IDLE" ticked (it is ticked by default) and tick "Add python.exe to PATH".
+- No pip packages are needed. The program uses only what comes with Python.
+- Double-click backup_run_with_python\run_alarm.bat. It finds the token in upstox_token.txt one folder up.
+
+FILES THE PROGRAM MAKES (next to the exe, or next to run_alarm.bat for the backup)
+- logs\alarm_log.csv       one line when the alarm first hits, one line at the end of each expiry day
+- logs\minutes_YYYYMMDD.csv every minute's strike, call, put, time value and ratio
+- settings.json            the window size and place, and a token saved with the "Token" button
+
+KEEP THE TOKEN PRIVATE
+upstox_token.txt lets anyone read market data with the Upstox account it belongs to (it cannot place orders).
+Do not email or share the folder outside the office.

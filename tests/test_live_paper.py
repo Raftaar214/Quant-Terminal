@@ -201,6 +201,10 @@ def test_orb_future_is_rejected_for_live_paper():
         paper.PaperSession(base_strategy(orb={"instrument": "future"}, entry_days={"dte": []}), ["NIFTY"], RATES)
 
 
+def four(ticks):
+    return [tuple(t[:4]) for t in ticks]
+
+
 def varint(value):
     out = bytearray()
     while True:
@@ -222,7 +226,7 @@ def upstox_frame(key, price, wrap):
 
 @pytest.mark.parametrize("wrap", [lambda l: field(1, l), lambda l: field(2, field(1, field(1, l))), lambda l: field(2, field(2, field(1, l))), lambda l: field(3, field(1, l))])
 def test_upstox_tick_decoder(wrap):
-    assert decode_upstox(upstox_frame("NSE_FO|45450", 219.3, wrap)) == [("NSE_FO|45450", 219.3, None, None)]
+    assert four(decode_upstox(upstox_frame("NSE_FO|45450", 219.3, wrap))) == [("NSE_FO|45450", 219.3, None, None)]
 
 
 def test_upstox_decoder_reads_best_bid_and_ask():
@@ -231,22 +235,22 @@ def test_upstox_decoder_reads_best_bid_and_ask():
     second = varint(1 << 3) + varint(65) + varint(2 << 3 | 1) + struct.pack("<d", 218.9) + varint(3 << 3) + varint(65) + varint(4 << 3 | 1) + struct.pack("<d", 219.6)
     market_ff = field(1, ltpc) + field(2, field(1, v3_quote) + field(1, second))
     frame = varint(1 << 3) + varint(1) + field(2, field(1, b"NSE_FO|45450") + field(2, field(2, field(1, market_ff))))
-    assert decode_upstox(frame) == [("NSE_FO|45450", 219.3, 219.05, 219.45)], "full mode: best level of marketLevel"
+    assert four(decode_upstox(frame)) == [("NSE_FO|45450", 219.3, 219.05, 219.45)], "full mode: best level of marketLevel"
     greeks = field(1, ltpc) + field(2, v3_quote)
     frame = varint(1 << 3) + varint(1) + field(2, field(1, b"NSE_FO|45450") + field(2, field(3, greeks)))
-    assert decode_upstox(frame) == [("NSE_FO|45450", 219.3, 219.05, 219.45)], "option_greeks mode: firstDepth"
+    assert four(decode_upstox(frame)) == [("NSE_FO|45450", 219.3, 219.05, 219.45)], "option_greeks mode: firstDepth"
     v2_quote = varint(1 << 3) + varint(650) + varint(2 << 3 | 1) + struct.pack("<d", 219.0) + varint(3 << 3) + varint(4) + varint(4 << 3) + varint(130) + varint(5 << 3 | 1) + struct.pack("<d", 219.5)
     frame = varint(1 << 3) + varint(1) + field(2, field(1, b"NSE_FO|1") + field(2, field(2, field(1, field(1, ltpc) + field(2, field(1, v2_quote))))))
-    assert decode_upstox(frame) == [("NSE_FO|1", 219.3, 219.0, 219.5)], "older quote layout with prices at fields 2 and 5"
+    assert four(decode_upstox(frame)) == [("NSE_FO|1", 219.3, 219.0, 219.5)], "older quote layout with prices at fields 2 and 5"
     empty_book = varint(2 << 3 | 1) + struct.pack("<d", 0.0) + varint(4 << 3 | 1) + struct.pack("<d", 0.0)
     frame = varint(1 << 3) + varint(1) + field(2, field(1, b"NSE_FO|2") + field(2, field(3, field(1, ltpc) + field(2, empty_book))))
-    assert decode_upstox(frame) == [("NSE_FO|2", 219.3, None, None)], "no orders on a side shows as no price"
+    assert four(decode_upstox(frame)) == [("NSE_FO|2", 219.3, None, None)], "no orders on a side shows as no price"
 
 
 def test_angel_tick_decoder_converts_paise():
     frame = struct.pack("<BB25sqqq", 1, 2, b"45450", 7, 1740729552723, 21930)
-    assert decode_angel(frame) == [("2|45450", 219.3, None, None)]
-    assert decode_angel(b"short") == []
+    assert four(decode_angel(frame)) == [("2|45450", 219.3, None, None)]
+    assert four(decode_angel(b"short")) == []
 
 
 def test_angel_snap_quote_has_best_bid_and_ask():
@@ -256,12 +260,12 @@ def test_angel_snap_quote_has_best_bid_and_ask():
     levels = [(1, 650, 21905, 3), (1, 130, 21900, 1)] + [(1, 0, 0, 0)] * 3 + [(0, 65, 21945, 2), (0, 65, 21950, 1)] + [(0, 0, 0, 0)] * 3
     for number, level in enumerate(levels):
         struct.pack_into("<hqqh", body, 147 + number * 20, *level)
-    assert decode_angel(bytes(body)) == [("2|45450", 219.3, 219.05, 219.45)]
+    assert four(decode_angel(bytes(body))) == [("2|45450", 219.3, 219.05, 219.45)]
     currency = bytearray(body)
     struct.pack_into("<BB25sqqq", currency, 0, 3, 13, b"1234", 7, 1, 928750000)
     struct.pack_into("<hqqh", currency, 147, 1, 1, 928700000, 1)
     struct.pack_into("<hqqh", currency, 147 + 5 * 20, 0, 1, 928800000, 1)
-    assert decode_angel(bytes(currency)) == [("13|1234", 92.875, 92.87, 92.88)], "currency prices are in units of 1e-7"
+    assert four(decode_angel(bytes(currency))) == [("13|1234", 92.875, 92.87, 92.88)], "currency prices are in units of 1e-7"
 
 
 def manager_for(workspace, broker, clock):
@@ -315,3 +319,159 @@ def test_outside_market_hours_no_broker_call_is_made(workspace):
     broker.fail = BrokerError("should not be called")
     manager.pump()
     assert paper.get_session(session_id, manager)["message"] == "Market closed"
+
+
+def test_one_leg_squared_off_by_hand_at_the_quote_and_the_rest_stays_open():
+    run = Runner(costs={"slippage_pct": 1.0, "slippage_min_points": 0.0})
+    position = run.enter()
+    ce, pe = position["legs"]
+    run.session.square_off_leg(at("10:00", 5), position, 0, 120.0)
+    assert (ce["exit"], ce["reason"], ce["exit_ts"]) == (120.0, "manual_square_off", f"{DAY}T10:00:05"), "a sold leg buys back at the ask, no slippage on top"
+    assert ce["exit_cost"] > 0 and "exit" not in pe and run.session.state["open"] == [position]
+    assert "Squared off by hand: BUY 25000 CE @ 120.00 (ask)" in run.session.state["events"][-1]["text"]
+    run.tick(at("10:01", 2), "25000PE", 80.0)
+    assert pe["last"] == 80.0, "the other leg keeps streaming"
+    run.session.square_off_leg(at("10:02", 0), position, 1, None)
+    assert pe["exit"] == pytest.approx(80.0 * 1.01), "no quote: last price plus the strategy's slippage"
+    closed = run.session.state["closed"][-1]
+    assert not run.session.state["open"] and closed["exit_reason"] == "manual_square_off"
+    assert closed["net_pnl"] == pytest.approx(closed["gross_pnl"] - closed["costs"])
+
+
+def test_manager_squares_off_a_leg_at_the_streamed_quote(workspace, monkeypatch):
+    monkeypatch.setattr(paper, "SAVE_SECONDS", 0.0)
+    broker, clock = FakeBroker(), {"now": at("09:19", 0)}
+    manager = manager_for(workspace, broker, clock)
+    session_id = manager.create("demo", "upstox", base_strategy(), ["NIFTY"], RATES)
+    manager.pump()
+    clock["now"] = at("09:20", 10)
+    broker.feed.on_ticks([("SPOT", 25000.0)] + [(f"{DAY}|{k:g}{t}", quote(k, t)) for k in STRIKES for t in ("CE", "PE")])
+    manager.pump()
+    clock["now"] = at("09:21", 1)
+    broker.feed.on_ticks([(f"{DAY}|25000{t}", 100.0) for t in ("CE", "PE")])
+    manager.pump()
+    session, name = manager._sessions[session_id]
+    key = manager._open_leg_keys(session)["1-1"]
+    manager._quotes[(name, key)] = {"bid": 98.0, "ask": 98.5, "ltp": 98.2}
+    clock["now"] = at("10:00", 0)
+    assert manager.square_off_leg(session_id, "1-1") == {"leg": "1-1", "exit": 98.5, "at": "ask"}
+    with pytest.raises(LookupError):
+        manager.square_off_leg(session_id, "1-1")
+    with pytest.raises(LookupError):
+        manager.square_off_leg(session_id, "7-0")
+    with pytest.raises(KeyError):
+        manager.square_off_leg(999, "1-0")
+    saved = paper.get_session(session_id, manager)
+    assert saved["open_positions"] == 1 and saved["status"] in ("running", "waiting"), "the other leg and the test keep running"
+    assert manager.stop_session(session_id)
+
+
+# ------------------------------------------------------------------------------------------------ faults that must not stop the other tests
+def test_a_database_error_does_not_stop_the_runner(workspace, monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(paper, "SAVE_SECONDS", 0.0)
+    broker, clock = FakeBroker(), {"now": at("09:19", 0)}
+    manager = manager_for(workspace, broker, clock)
+    session_id = manager.create("demo", "upstox", base_strategy(), ["NIFTY"], RATES)
+    real = paper._save
+
+    def locked(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(paper, "_save", locked)
+    manager.pump()
+    assert session_id in manager._sessions and manager._status[session_id][0] == "running"
+    assert manager._sessions[session_id][0].dirty, "still waiting to be saved"
+    monkeypatch.setattr(paper, "_save", real)
+    manager._saved_at.clear()
+    manager.pump()
+    assert paper.get_session(session_id)["status"] == "running" and not manager._sessions[session_id][0].dirty
+
+
+def test_the_runner_keeps_going_after_an_unexpected_error(workspace, monkeypatch):
+    manager = manager_for(workspace, FakeBroker(), {"now": at("09:19", 0)})
+    calls = []
+
+    def pump(block=0.0):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        manager._stop.set()
+
+    monkeypatch.setattr(manager, "pump", pump)
+    manager._loop()
+    assert len(calls) == 2
+
+
+def test_one_unreadable_saved_test_does_not_block_the_others(workspace):
+    broker, clock = FakeBroker(), {"now": at("09:19", 0)}
+    first = manager_for(workspace, broker, clock)
+    bad, good = (first.create(n, "upstox", base_strategy(), ["NIFTY"], RATES) for n in ("bad", "good"))
+    with paper._db() as con:
+        con.execute("UPDATE forward_sessions SET state_json='{broken' WHERE id=?", (bad,))
+    second = manager_for(workspace, broker, clock)
+    second._load_sessions()
+    assert set(second._sessions) == {good}
+    with paper._db() as con:
+        row = con.execute("SELECT status, message FROM forward_sessions WHERE id=?", (bad,)).fetchone()
+    assert row["status"] == "error" and "could not be loaded" in row["message"]
+
+
+def test_a_file_error_while_preparing_the_day_is_retried(workspace):
+    broker, clock = FakeBroker(), {"now": at("09:19", 0)}
+    manager = manager_for(workspace, broker, clock)
+    broker.fail = FileNotFoundError("instrument file is being replaced")
+    session_id = manager.create("demo", "upstox", base_strategy(), ["NIFTY"], RATES)
+    manager.pump()
+    assert session_id in manager._sessions and "unavailable" in manager._status[session_id][1]
+    broker.fail = None
+    manager._retry_at.clear()
+    manager.pump()
+    assert manager._status[session_id][0] == "running"
+
+
+def test_an_open_reader_of_the_database_does_not_hold_up_the_runner(workspace, monkeypatch):
+    import sqlite3
+    import time as clock_time
+    monkeypatch.setattr(paper, "SAVE_SECONDS", 0.0)
+    broker, clock = FakeBroker(), {"now": at("09:19", 0)}
+    manager = manager_for(workspace, broker, clock)
+    for n in range(40):
+        manager.create(f"demo {n}", "upstox", base_strategy(), ["NIFTY"], RATES)
+    reader = sqlite3.connect(paper.runtime_dir() / "app.db")
+    cursor = reader.execute("SELECT * FROM forward_sessions ORDER BY id")
+    cursor.fetchone()                                   # the read stays open while the runner saves
+    began = clock_time.monotonic()
+    manager.pump()
+    took = clock_time.monotonic() - began
+    reader.close()
+    assert took < 10, f"saving waited {took:.1f} s for the reader"
+    assert not any(session.dirty for session, _ in manager._sessions.values())
+
+
+def test_a_low_memory_moment_does_not_stop_a_test_and_errors_are_named(workspace, monkeypatch):
+    broker, clock = FakeBroker(), {"now": at("09:19", 0)}
+    manager = manager_for(workspace, broker, clock)
+    session_id = manager.create("demo", "upstox", base_strategy(), ["NIFTY"], RATES)
+    manager.pump()
+    session = manager._sessions[session_id][0]
+    real = session.on_tick
+
+    def raising(exc):
+        def on_tick(*args):
+            raise exc
+        return on_tick
+
+    session.on_tick = raising(MemoryError())
+    broker.feed.on_ticks([("SPOT", 25000.0)])
+    manager.pump()
+    assert session_id in manager._sessions, "a low-memory moment is retried on the next tick"
+    session.on_tick = real
+    broker.feed.on_ticks([("SPOT", 25000.0)])
+    manager.pump()
+    assert manager._status[session_id][0] == "running"
+    session.on_tick = raising(ValueError())
+    broker.feed.on_ticks([("SPOT", 25000.0)])
+    manager.pump()
+    saved = paper.get_session(session_id)
+    assert saved["status"] == "error" and "ValueError" in saved["message"]

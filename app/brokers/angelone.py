@@ -12,8 +12,10 @@ import numpy as np
 import pyotp
 
 from ..config import cache_dir, instruments
-from .base import AuthError, Broker, BrokerError, Chain, Instruments, clean_price
+from .base import IST, AuthError, Broker, BrokerError, Chain, Instruments, clean_price, parse_candles
 from .feeds import AngelFeed
+
+CANDLES = "/rest/secure/angelbroking/historical/v1/getCandleData"
 
 FEED_EXCHANGE = {"NSE": 1, "NFO": 2, "BSE": 3, "BFO": 4, "MCX": 5, "CDS": 13}
 FUTURE_TYPES = {"FUTCOM", "FUTIDX"}
@@ -190,6 +192,19 @@ class AngelOneBroker(Broker):
                                 "bid_qty": bid.get("quantity") if bid else None, "ask_qty": ask.get("quantity") if ask else None,
                                 "change": row.get("netChange"), "oi": row.get("opnInterest")}
         return out
+
+    def intraday_candles(self, key: str, day: str) -> List[dict]:
+        """Today's one-minute candles for a live feed key ("exchange number|token"), read-only historical data."""
+        names = {number: name for name, number in FEED_EXCHANGE.items()}
+        number, _, token = str(key).partition("|")
+        exchange = names.get(int(number)) if number.isdigit() else None
+        if not exchange or not token:
+            raise BrokerError(f"Angel One cannot read candles for {key}")
+        now = datetime.now(IST)
+        until = f"{day} 23:59" if day < now.date().isoformat() else now.strftime("%Y-%m-%d %H:%M")
+        data = self._request("POST", CANDLES, {"exchange": exchange, "symboltoken": token, "interval": "ONE_MINUTE",
+                                               "fromdate": f"{day} 09:00", "todate": until}) or []
+        return parse_candles(data, day)
 
     def chain(self, symbol: str, expiry: str) -> Chain:
         self._load_master()

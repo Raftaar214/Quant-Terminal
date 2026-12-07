@@ -263,3 +263,15 @@ def test_waiting_legs_are_listed_on_the_session(workspace):
     session_id = manager.create("x", "upstox", plan, plan["underlyings"], R, None, kind="legs")
     shown = paper.get_session(session_id, manager)
     assert shown["open_positions"] == 0 and [(l["key"], l["qty"]) for l in shown["pending_legs"]] == [("CE", 65), ("NG", 2500)]
+
+
+def test_manual_trade_leg_squared_off_by_hand():
+    s = session([{"key": "CE", "action": "SELL", "lots": 1}, {"key": "PE", "action": "BUY", "lots": 1}])
+    s.fill_from_quotes(at(FRI, "10:00"), {"CE": {"bid": 120.0, "ask": 120.5, "ltp": 120.2}, "PE": {"bid": 110.0, "ask": 110.4, "ltp": 110.1}})
+    position = s.state["open"][0]
+    s.square_off_leg(at(FRI, "11:00"), position, 1, 105.0)
+    pe = position["legs"][1]
+    assert (pe["exit"], pe["reason"]) == (105.0, "manual_square_off") and pe["pnl"] == pytest.approx((105.0 - 110.4) * 65)
+    assert s.state["open"] and not s.state["finished"], "the sold call is still open"
+    s.square_off_leg(at(FRI, "11:01"), position, 0, None)
+    assert not s.state["open"] and s.state["closed"][-1]["exit_reason"] == "manual_square_off" and s.state["finished"]

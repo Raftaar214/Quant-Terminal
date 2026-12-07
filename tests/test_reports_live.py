@@ -14,7 +14,11 @@ from app import paper
 from conftest import base_strategy, flat_market, write_bars
 from test_live_paper import DAY, RATES, STRIKES, FakeBroker, at, quote
 
-SHEETS = ["Summary", "Charts", "Daily P&L", "Monthly", "Yearly", "Weekday", "Tradebook", "Legs"]
+SHEETS = ["Summary", "Daily", "Trades", "Legs", "Monthly", "Weekly", "Yearly", "Parameters"]
+
+
+def summary_rows(book):
+    return {row[0]: row[1] for row in book["Summary"].iter_rows(min_row=1, max_col=2, values_only=True) if row[0]}
 
 
 def charts_in(content: bytes) -> int:
@@ -32,6 +36,7 @@ def client(workspace, monkeypatch):
 
 def running_session(monkeypatch):
     import app.main as main
+    main.manager.shutdown()        # the app's own runner must not also pick up the test created below
     monkeypatch.setattr(paper, "SAVE_SECONDS", 0.0)
     broker, clock = FakeBroker(), {"now": at("09:19", 0)}
     manager = paper.ForwardManager(broker_factory=lambda name: broker, clock=lambda: clock["now"])
@@ -57,11 +62,20 @@ def test_backtest_excel_report(client, workspace):
     assert response.status_code == 200 and response.headers["content-type"].startswith("application/vnd.openxmlformats")
     assert "delta_0dte_backtest" in response.headers["content-disposition"]
     book = load_workbook(io.BytesIO(response.content))
-    assert all(name in book.sheetnames for name in SHEETS + ["Strategy settings", "Skipped entries"])
-    assert book["Tradebook"].max_row == 2 and book["Summary"]["A1"].value == "delta 0dte"
-    labels = [row[0].value for row in book["Summary"].iter_rows(min_row=1, max_col=1)]
-    assert "Maximum drawdown (Rs)" in labels and "Sharpe ratio" in labels
+    assert book.sheetnames == SHEETS + ["Skipped entries"]
+    rows = summary_rows(book)
+    assert book["Summary"]["A1"].value == "Backtest report" and rows["Strategy"] == f"delta 0dte · run #{job_id}"
+    assert book["Trades"].max_row == 2 and book["Daily"].max_row == 2 and book["Trades"]["F2"].value.startswith("SELL")
+    assert {"Max drawdown", "Sharpe", "Stop-hit rate", "Worst intraday %", "Longest drawdown (days)"} <= set(rows)
+    assert book["Daily"]["E2"].number_format.startswith('"₹"') and book["Daily"].freeze_panes == "A2"
     assert charts_in(response.content) == 3
+    page = client.get(f"/api/backtests/{job_id}/report.html")
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert "delta_0dte_backtest" in page.headers["content-disposition"] and page.headers["content-disposition"].endswith('.html"')
+    text = page.text
+    for part in ("<h1>delta 0dte · run #", "Day-wise P&amp;L (1 days)", "Trades (1 entries)", "Monthly P&amp;L (with ROI on capital)", "All metrics",
+                 "Strategy parameters", "Toggle dark / light"):
+        assert part in text, part
 
 
 def test_forward_list_shows_strategy_name_and_live_stream(client, monkeypatch):
@@ -93,6 +107,7 @@ def test_ltp_is_saved_on_every_tick_not_only_at_minute_close(client, monkeypatch
 
 def test_margin_used_and_utilisation(client, monkeypatch, workspace):
     import app.main as main
+    main.manager.shutdown()        # the app's own runner must not also pick up the test created below
     monkeypatch.setattr(paper, "SAVE_SECONDS", 0.0)
     broker, clock = FakeBroker(), {"now": at("09:19", 0)}
     manager = paper.ForwardManager(broker_factory=lambda name: broker, clock=lambda: clock["now"])
@@ -204,12 +219,18 @@ def test_forward_excel_report_while_running_and_after_stop(client, monkeypatch):
     running = client.get(f"/api/forward/{session_id}/report.xlsx")
     assert running.status_code == 200
     book = load_workbook(io.BytesIO(running.content))
-    assert book["Open positions"].max_row == 3 and book["Summary"]["A1"].value == "delta 0dte"
+    assert book["Open positions"].max_row == 3 and book["Summary"]["A1"].value == "Forward test report"
+    assert summary_rows(book)["Strategy"] == f"delta 0dte · paper test #{session_id}"
+    page = client.get(f"/api/forward/{session_id}/report.html")
+    assert page.status_code == 200 and "Open positions (2)" in page.text and "SELL 25000CE" in page.text and "Day-wise P&amp;L (1 days)" in page.text
     assert manager.stop_session(session_id)
     stopped = load_workbook(io.BytesIO(client.get(f"/api/forward/{session_id}/report.xlsx").content))
-    assert stopped["Tradebook"].max_row == 2 and stopped["Open positions"].max_row == 1
-    assert stopped["Tradebook"]["I2"].value == "session_stopped"
+    assert stopped["Trades"].max_row == 2 and stopped["Open positions"].max_row == 1
+    assert stopped["Trades"]["I2"].value == "session_stopped" and stopped["Legs"].max_row == 3
     assert all(name in stopped.sheetnames for name in SHEETS)
+    page = client.get(f"/api/forward/{session_id}/report.html").text
+    assert "Trades (1 entries)" in page and "session stopped" in page
+    assert client.get("/api/forward/999/report.html").status_code == 404
 
 
 def test_live_stream_requires_access_from_other_devices(workspace):

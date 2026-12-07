@@ -1,0 +1,30 @@
+NIFTY OPTION ALARM - for weekly expiry day
+
+WHAT IT IS
+On weekly expiry day this window shows the alarm ratio from 09:22 to 14:59. It shows the current minute live
+(at 14:23 it says "alarm ratio at 14:23 LIVE, updating") and changes every few seconds.
+The alarm itself is decided when each minute closes (the 14:23 minute at about 14:24:02).
+When it first reaches 1.50 it beeps nonstop and shows in red:  OPTION ALARM. NO NEW ENTRIES TODAY
+The beeps go on until you click STOP SOUND.
+The red message stays on till the end of the day, even if the ratio falls back.
+The program only reads prices. It never places or closes any order.
+
+EVERY WEEKLY EXPIRY DAY
+1. Start OptionAlarm.exe before 09:15 and leave it open all day, with the PC sound on.
+   (If you start it late, it fills in the minutes it missed.)
+2. Nothing to do until the alarm comes. "STOP SOUND" stops the beeps; the red message stays.
+   You can make the window bigger or smaller by dragging its edge or corner; it opens at that size next time.
+
+WHEN THE ALARM HITS
+1. Open no new tranche for the rest of that day, buy or sell.
+2. Do not close anything because of the alarm. Open tranches square up by the normal rule.
+   Whatever is still open at 14:59 is closed as on any expiry day.
+3. Next morning the alarm is off and trading is normal in the new weekly contract.
+
+IF SOMETHING IS WRONG
+- Red text "Upstox refused the token": ask Rahul for a new token and put it in upstox_token.txt
+  (same folder as OptionAlarm.exe), or click "Token", paste it, Check, Save.
+  The token now in the folder is valid till 13 May 2027.
+- Red text about the internet: check the internet; the alarm keeps trying and fills in missed minutes.
+- On days that are not weekly expiry it says "Alarm off". That is normal.
+- To see what the alarm looks like: click "Replay a day", day 2026-09-22, Play. Then "Back to live".

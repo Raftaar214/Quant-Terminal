@@ -13,14 +13,16 @@ from __future__ import annotations
 import json
 import queue
 import sqlite3
+import sys
 import threading
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from . import black76, legs, secure_store
+from . import algos, black76, legs, secure_store
 from .brokers import AuthError, Broker, BrokerError, create_broker
 from .brokers.base import Instruments
 from .config import expiry_close, instruments, last_bar, load_settings, lot_size, runtime_dir
@@ -39,6 +41,14 @@ QUOTE_FRESH_SECONDS = 30.0
 
 def now_ist() -> datetime:
     return datetime.now(IST).replace(tzinfo=None)
+
+
+def trade_time(extra: Optional[dict]) -> Optional[datetime]:
+    """The exchange time of a tick's last trade (IST, like the app's clock), or None when the feed did not send one."""
+    stamp = (extra or {}).get("ltt")
+    if not isinstance(stamp, (int, float)) or stamp < 10 ** 12:
+        return None
+    return datetime.fromtimestamp(stamp / 1000.0, IST).replace(tzinfo=None)
 
 
 def _hhmm(moment: datetime) -> str:
@@ -293,10 +303,10 @@ class PaperSession:
                     self._close_leg(moment, leg, price, reason)
         self._archive(moment)
 
-    def _close_leg(self, moment: datetime, leg: dict, price: float, reason: str, settled: bool = False) -> None:
+    def _close_leg(self, moment: datetime, leg: dict, price: float, reason: str, settled: bool = False, exact: bool = False) -> None:
         spec = self.spec
         is_buy = leg["action"] == "BUY"
-        fill = price if settled else float(slipped(price, not is_buy, spec.slippage_pct, spec.slippage_min_points))
+        fill = float(price) if settled or exact else float(slipped(price, not is_buy, spec.slippage_pct, spec.slippage_min_points))
         cost = 0.0 if settled else float(order_cost(fill, leg["qty"], not is_buy, "options", self.rates)) + spec.brokerage_per_order
         leg.update(exit=fill, exit_ts=moment.isoformat(timespec="seconds"), reason=reason, exit_cost=cost, pnl=(1 if is_buy else -1) * (fill - leg["entry"]) * leg["qty"])
         leg.pop("exit_order", None)
@@ -488,6 +498,15 @@ class PaperSession:
                 continue
             self._queue_entry(symbol, expiry, closed, number, [{"action": l.action, "type": l.type, "strike": k, "qty": l.lots * lot, "entry_delta": abs(bar.delta(l.type, k))} for l, k in zip(group.legs, strikes)])
 
+    def square_off_leg(self, moment: datetime, position: dict, number: int, price: Optional[float]) -> float:
+        """Close one leg by hand: at the given bid (a bought leg) or ask (a sold leg), else at its last price with the usual slippage.
+        The rest of the position stays open and keeps its own exits."""
+        leg = position["legs"][number]
+        self._close_leg(moment, leg, price if price else leg["last"], "manual_square_off", exact=bool(price))
+        self.log(moment, "square_off", leg_square_off_text(leg, bool(price)))
+        self._archive(moment)
+        return leg["exit"]
+
     def stop(self, moment: datetime) -> None:
         for position in self.state["open"]:
             for leg in position["legs"]:
@@ -500,23 +519,40 @@ class PaperSession:
         self.log(moment, "stopped", "Forward test stopped")
 
 
+def leg_square_off_text(leg: dict, at_quote: bool) -> str:
+    """The activity line for a leg closed by hand."""
+    side = "SELL" if leg["action"] == "BUY" else "BUY"
+    where = ("bid" if leg["action"] == "BUY" else "ask") if at_quote else "last price"
+    name = leg.get("label") or (f"{float(leg['strike']):g} {leg.get('type', '')}".strip() if leg.get("strike") is not None else leg.get("type", "leg"))
+    net = leg["pnl"] - leg.get("entry_cost", 0.0) - leg.get("exit_cost", 0.0)
+    return f"Squared off by hand: {side} {name} @ {leg['exit']:.2f} ({where}), leg net {net:,.2f}"
+
+
 # persistence and runner
 def build_session(params: Dict[str, Any], state: Optional[dict] = None):
     """A strategy session, or a manual leg trade picked from the instrument file."""
     if params.get("kind") == "legs":
         return legs.LegSession(params["strategy"], params["cost_rates"], state)
+    if params.get("kind") == "algo":
+        return algos.AlgoSession(params["strategy"], params["cost_rates"], state)
     return PaperSession(params["strategy"], params["symbols"], params["cost_rates"], state)
 
 
 def session_margin(params: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Optional[float]]:
     if params.get("kind") == "legs":
         return legs.margin_status(params["strategy"], state)
+    if params.get("kind") == "algo":
+        return algos.margin_status(params["strategy"], state)
     return margin_status(params["strategy"], params["symbols"], state)
 
 
 def _db() -> sqlite3.Connection:
     con = sqlite3.connect(runtime_dir() / "app.db", timeout=30)
     con.row_factory = sqlite3.Row
+    try:
+        con.execute("PRAGMA journal_mode=WAL")          # a reader of the database never holds up the runner's saves
+    except sqlite3.OperationalError:
+        pass                                            # only the first switch can meet a busy database; the next connection tries again
     con.execute("""CREATE TABLE IF NOT EXISTS forward_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, broker TEXT NOT NULL,
                    status TEXT NOT NULL, message TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, params_json TEXT NOT NULL, state_json TEXT NOT NULL)""")
     return con
@@ -542,7 +578,7 @@ class ForwardManager:
         self._feeds: Dict[str, Any] = {}
         self._feed_status: Dict[str, str] = {}
         self._last_tick: Dict[str, float] = {}
-        self._ticks: "queue.Queue[Tuple[str, str, float, datetime]]" = queue.Queue()
+        self._ticks: "queue.Queue[Tuple[str, str, float, datetime, Optional[datetime]]]" = queue.Queue()
         self._sessions: Dict[int, Tuple[PaperSession, str]] = {}
         self._status: Dict[int, Tuple[str, str]] = {}
         self._saved_at: Dict[int, float] = {}
@@ -567,6 +603,9 @@ class ForwardManager:
         self._stop.set()
         for feed in self._feeds.values():
             feed.stop()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)          # the runner finishes its last pass before the final save, so nothing writes after it
         with self._lock:
             for session_id, (session, _) in self._sessions.items():
                 self._persist(session_id, session)
@@ -581,14 +620,30 @@ class ForwardManager:
     def _loop(self) -> None:
         self._load_sessions()
         while not self._stop.is_set():
-            self.pump(block=0.25)
+            try:
+                self.pump(block=0.25)
+            except Exception:                  # the runner thread serves every test: one fault must never end it
+                traceback.print_exc()
+                self._stop.wait(1.0)
 
     def _load_sessions(self) -> None:
         with self._lock, _db() as con:
             for row in con.execute("SELECT * FROM forward_sessions WHERE status IN ('running','waiting')").fetchall():
-                params = json.loads(row["params_json"])
-                self._sessions[row["id"]] = (build_session(params, json.loads(row["state_json"])), row["broker"])
+                try:
+                    params = json.loads(row["params_json"])
+                    session = self._attach(build_session(params, json.loads(row["state_json"])), row["broker"])
+                except Exception as exc:       # one unreadable test must not keep the others from starting
+                    con.execute("UPDATE forward_sessions SET status='error', message=? WHERE id=?",
+                                (f"This test could not be loaded: {type(exc).__name__}: {exc}", row["id"]))
+                    continue
+                self._sessions[row["id"]] = (session, row["broker"])
                 self._status[row["id"]] = ("waiting", "")
+
+    def _attach(self, session, broker: str):
+        """Algo sessions read the latest streamed values (bid, ask, quantities, volume, OI) of any instrument."""
+        if hasattr(session, "book"):
+            session.book = lambda key, _name=broker: self._quotes.get((_name, key), {})
+        return session
 
     def _broker(self, name: str) -> Broker:
         if name not in self._brokers:
@@ -606,7 +661,10 @@ class ForwardManager:
                     entry["ltp"], entry["at"] = price, time.monotonic()
                     if len(tick) >= 4:
                         entry["bid"], entry["ask"] = tick[2], tick[3]
-                    self._ticks.put((name, key, price, stamp))
+                    if len(tick) >= 5 and tick[4]:
+                        entry.update(tick[4])          # volume, open interest, best bid and ask quantity
+                    traded = trade_time(tick[4]) if len(tick) >= 5 else None
+                    self._ticks.put((name, key, price, stamp, traded))
                 self._bump()
 
             def on_status(text):
@@ -708,12 +766,18 @@ class ForwardManager:
 
     def _persist(self, session_id: int, session: PaperSession) -> None:
         status, message = self._status.get(session_id, ("waiting", ""))
-        _save(session_id, session, status, message)
         self._saved_at[session_id] = time.monotonic()
+        try:
+            _save(session_id, session, status, message)
+        except sqlite3.Error as exc:           # busy or full disk: the test keeps running and is saved again on the next pass
+            session.dirty = True
+            print(f"Test {session_id} could not be saved and will be retried: {exc}", file=sys.stderr)
 
     def _fail(self, session_id: int, session: PaperSession, moment: datetime, exc: Exception) -> None:
-        session.log(moment, "error", str(exc))
-        self._status[session_id] = ("error", str(exc))
+        text = str(exc) if isinstance(exc, BrokerError) and str(exc) else f"{type(exc).__name__}: {exc}".rstrip(": ")
+        traceback.print_exception(exc)
+        session.log(moment, "error", text)
+        self._status[session_id] = ("error", text)
         self._persist(session_id, session)
         self._sessions.pop(session_id, None)
         self.release(f"session:{session_id}")
@@ -726,11 +790,16 @@ class ForwardManager:
             item = None
         with self._lock:
             while item is not None:
-                name, key, price, stamp = item
+                name, key, price, stamp, traded = item
                 for session_id, (session, broker) in list(self._sessions.items()):
                     if broker == name:
                         try:
-                            session.on_tick(stamp, key, price)
+                            if getattr(session, "takes_trade_time", False):
+                                session.on_tick(stamp, key, price, traded)    # candles by the exchange's trade time
+                            else:
+                                session.on_tick(stamp, key, price)
+                        except MemoryError:            # passes by itself, and stopping here would leave an open position unwatched
+                            print(f"Test {session_id}: low memory, this tick was skipped", file=sys.stderr)
                         except Exception as exc:  # a faulty strategy stops only its own test
                             self._fail(session_id, session, stamp, exc)
                 try:
@@ -755,6 +824,10 @@ class ForwardManager:
                     session.log(moment, "feed", f"Subscribed to {len(keys)} live instruments")
                 if session.markets:
                     session.advance(moment)
+                    if getattr(session, "resubscribe", None) is not None:
+                        # an algo follows the at-the-money strike: stream the new window, drop the strikes it left
+                        self.claim(broker, f"session:{session_id}", session.resubscribe)
+                        session.resubscribe = None
                     silent = time.monotonic() - self._last_tick.get(broker, time.monotonic())
                     feed = self._feed_status.get(broker, "connecting")
                     message = "" if silent < FEED_SILENT_SECONDS and feed == "connected" else f"Live ticks are not arriving ({feed}). Paper fills wait for the next tick."
@@ -763,7 +836,7 @@ class ForwardManager:
             self.forget_broker(broker)
             self._fail(session_id, session, moment, exc)
             return
-        except BrokerError as exc:
+        except (BrokerError, OSError, MemoryError) as exc:
             self._retry_at[session_id] = time.monotonic() + 15.0
             self._status[session_id] = ("running" if session.markets else "waiting", f"Live prices unavailable: {exc}")
         except Exception as exc:  # a faulty strategy stops only its own test
@@ -785,7 +858,7 @@ class ForwardManager:
 
     def create(self, name: str, broker: str, strategy: dict, symbols: List[str], rates: dict, strategy_id: Optional[str] = None, kind: str = "strategy") -> int:
         params = {"strategy": strategy, "symbols": symbols, "cost_rates": rates, "strategy_id": strategy_id, "kind": kind}
-        session = build_session(params)
+        session = self._attach(build_session(params), broker)
         client = self._broker(broker)
         client.test_connection()
         moment = self.clock()
@@ -838,6 +911,79 @@ class ForwardManager:
             with _db() as con:
                 return con.execute("DELETE FROM forward_sessions WHERE id=?", (session_id,)).rowcount > 0
 
+    def halt_session(self, session_id: int) -> bool:
+        """Kill switch of an algo test: close its position at the bid and take no more entries today."""
+        with self._lock:
+            item = self._sessions.get(session_id)
+            if item is None or not hasattr(item[0], "halt"):
+                return False
+            session = item[0]
+            session.halt(self.clock())
+            self._persist(session_id, session)
+            return True
+
+    def square_off_session(self, session_id: int) -> bool:
+        """Close a running algo test's position at the bid; the test keeps running for its next trade."""
+        with self._lock:
+            item = self._sessions.get(session_id)
+            if item is None or not hasattr(item[0], "square_off"):
+                return False
+            done = item[0].square_off(self.clock())
+            self._persist(session_id, item[0])
+            return done
+
+    def square_off_leg(self, session_id: int, leg_id: str) -> Dict[str, Any]:
+        """Close one open leg of a running test (any kind) at its streamed bid or ask. Raises KeyError when the test is not
+        running and LookupError when the leg is not open."""
+        with self._lock:
+            item = self._sessions.get(session_id)
+            if item is None:
+                raise KeyError(session_id)
+            session, name = item
+            position_id, _, number = leg_id.partition("-")
+            position = next((p for p in session.state["open"] if str(p["id"]) == position_id), None)
+            if position is None or not number.isdigit() or int(number) >= len(position["legs"]) or "exit" in position["legs"][int(number)]:
+                raise LookupError(leg_id)
+            leg = position["legs"][int(number)]
+            key = self._open_leg_keys(session).get(leg_id)
+            quote = self._quotes.get((name, key), {}) if key else {}
+            price = quote.get("bid") if leg["action"] == "BUY" else quote.get("ask")
+            price = float(price) if isinstance(price, (int, float)) and price > 0 else None
+            fill = session.square_off_leg(self.clock(), position, int(number), price)
+            self._persist(session_id, session)
+            self._bump()
+            return {"leg": leg_id, "exit": fill, "at": ("bid" if leg["action"] == "BUY" else "ask") if price else "ltp"}
+
+    def update_algo_params(self, session_id: int, changes: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Change exit and risk settings of a running algo test and save them, so a restart keeps them."""
+        with self._lock:
+            item = self._sessions.get(session_id)
+            if item is None or not hasattr(item[0], "update_params"):
+                return None
+            session = item[0]
+            params = session.update_params(changes, self.clock())
+            with _db() as con:
+                row = con.execute("SELECT params_json FROM forward_sessions WHERE id=?", (session_id,)).fetchone()
+                stored = json.loads(row["params_json"])
+                stored["strategy"]["params"] = params
+                con.execute("UPDATE forward_sessions SET params_json=? WHERE id=?", (json.dumps(stored), session_id))
+            self._persist(session_id, session)
+            return params
+
+    def algo_live(self, session_id: int) -> Optional[Dict[str, Any]]:
+        """The option chain a running algo test watches, priced from the live feed."""
+        with self._lock:
+            item = self._sessions.get(session_id)
+            if item is None or not hasattr(item[0], "live_chain"):
+                return None
+            return item[0].live_chain(self.clock())
+
+    def memory_state(self, session_id: int) -> Optional[dict]:
+        """A copy of a running test's state as it is now, newer than the last save to the database."""
+        with self._lock:
+            item = self._sessions.get(session_id)
+            return json.loads(json.dumps(item[0].state)) if item is not None else None
+
     def live_status(self, session_id: int) -> Optional[Tuple[str, str]]:
         return self._status.get(session_id) if session_id in self._sessions else None
 
@@ -845,7 +991,7 @@ class ForwardManager:
         """Live instrument key of every open leg, by the leg id the page uses (position id - leg number)."""
         out: Dict[str, str] = {}
         for position in session.state["open"]:
-            market = None if getattr(session, "kind", "") == "legs" else session.markets.get((position["symbol"], position["expiry"]))
+            market = None if getattr(session, "kind", "") in ("legs", "algo") else session.markets.get((position["symbol"], position["expiry"]))
             reverse = {col: key for key, col in market.keys.items()} if market is not None else {}
             for number, leg in enumerate(position["legs"]):
                 if "exit" in leg:
@@ -887,8 +1033,14 @@ class ForwardManager:
                         legs[f"{position['id']}-{number}"] = [round(leg["last"], 2), round(pnl, 2)]
             session = item[0]
             params = {"kind": getattr(session, "kind", "strategy"), "strategy": session.strategy, "symbols": session.symbols}
-            return {"net_pnl": net_pnl(state), "legs": legs, "shape": state_shape(state), "status": self._status.get(session_id, ("waiting", ""))[0],
-                    **session_margin(params, state)}
+            out = {"net_pnl": net_pnl(state), "legs": legs, "shape": state_shape(state), "status": self._status.get(session_id, ("waiting", ""))[0],
+                   **session_margin(params, state)}
+            if hasattr(session, "live_chain"):
+                # an algo page redraws its option chain and status with every tick; a new signal, scan or phase redraws the page
+                out["chain"] = session.live_chain(self.clock())
+                out["algo_live"] = algos.live_status(session.plan, state)
+                out["shape"] += "|" + algos.live_shape(state)
+            return out
 
 
 def margin_status(strategy: dict, symbols: List[str], state: Dict[str, Any]) -> Dict[str, Optional[float]]:
@@ -938,8 +1090,8 @@ def state_shape(state: Dict[str, Any]) -> str:
     return f"{len(state['open'])}-{len(state['closed'])}-{len(state['pending'])}-{legs_out}"
 
 
-def _public(row: sqlite3.Row, full: bool, live: Optional[Tuple[str, str]] = None) -> Dict[str, Any]:
-    state = json.loads(row["state_json"])
+def _public(row: sqlite3.Row, full: bool, live: Optional[Tuple[str, str]] = None, state: Optional[dict] = None) -> Dict[str, Any]:
+    state = state if state is not None else json.loads(row["state_json"])
     params = json.loads(row["params_json"])
     status, message = live or (row["status"], row["message"])
     source = str(params.get("strategy_id") or "")
@@ -950,8 +1102,15 @@ def _public(row: sqlite3.Row, full: bool, live: Optional[Tuple[str, str]] = None
            "created_at": row["created_at"], "updated_at": row["updated_at"], "symbols": params["symbols"], "open_positions": len(state["open"]),
            "closed_trades": len(state["closed"]), "net_pnl": net_pnl(state), "shape": state_shape(state), "mode": "paper",
            "kind": params.get("kind", "strategy"), **session_margin(params, state)}
+    if params.get("kind") == "algo":
+        out["algo_name"] = algos.ALGOS[params["strategy"]["algo"]]["label"]
+        out["shape"] += "|" + algos.live_shape(state)
+    if full and params.get("kind") == "algo":
+        out["algo"] = algos.view(params["strategy"], state)
     if full:
-        out.update(open=state["open"], closed=state["closed"][-200:][::-1], events=state["events"][-100:][::-1], daily=state["daily"], pending=len(state["pending"]),
+        # newest first by the time each event happened: replayed earlier candles log their own minute after the start line
+        events = sorted(state["events"], key=lambda e: e["ts"])[-100:][::-1]
+        out.update(open=state["open"], closed=state["closed"][-200:][::-1], events=events, daily=state["daily"], pending=len(state["pending"]),
                    pending_legs=[l for item in state["pending"] for l in item["legs"]])
     return out
 
@@ -964,54 +1123,79 @@ def list_sessions(manager: Optional[ForwardManager] = None) -> List[Dict[str, An
 def get_session(session_id: int, manager: Optional[ForwardManager] = None) -> Optional[Dict[str, Any]]:
     with _db() as con:
         row = con.execute("SELECT * FROM forward_sessions WHERE id=?", (session_id,)).fetchone()
-    return _public(row, True, manager.live_status(session_id) if manager else None) if row else None
+    if row is None:
+        return None
+    return _public(row, True, manager.live_status(session_id) if manager else None, manager.memory_state(session_id) if manager else None)
 
 
-def session_report(session_id: int) -> Optional[Tuple[str, bytes]]:
-    """Excel tradebook for a forward test: closed and open trades, daily P&L, charts and settings."""
+def _report_frames(state: Dict[str, Any]):
+    """Closed trades, every leg (closed and open) and the open positions of a forward test, laid out like a backtest's."""
     import pandas as pd
 
-    from .report import build_report
+    from .report_data import LEG_COLUMNS, TRADE_COLUMNS
+
+    def stamp(day: str, value: Any) -> str:
+        text = str(value or "")
+        return f"{day} {text}" if len(text) == 5 and ":" in text else text.replace("T", " ")[:16]
+
+    trades, legs, open_rows = [], [], []
+    for trade in state["closed"]:
+        credit = sum((1 if l["action"] == "SELL" else -1) * l["entry"] * l["qty"] for l in trade["legs"])
+        trades.append({"entry_id": trade["id"], "symbol": trade["symbol"], "date": trade["date"], "expiry": trade["expiry"], "structure": trade.get("structure"),
+                       "signal_ts": stamp(trade["date"], trade.get("signal")), "fill_ts": stamp(trade["date"], trade.get("fill_ts")),
+                       "exit_ts": stamp(trade["date"], trade.get("exit_ts")), "legs": "", "net_credit": round(credit, 2), "exit_reason": trade["exit_reason"],
+                       "gross_pnl": trade["gross_pnl"], "costs": trade["costs"], "net_pnl": trade["net_pnl"], "flags": ""})
+    for group, is_open in ((state["closed"], False), (state["open"], True)):
+        for trade in group:
+            for leg in trade["legs"]:
+                closed = "exit" in leg
+                pnl = leg["pnl"] if closed else (1 if leg["action"] == "BUY" else -1) * (leg["last"] - leg["entry"]) * leg["qty"]
+                legs.append({"entry_id": trade["id"], "symbol": trade["symbol"], "expiry": trade.get("expiry") or leg.get("expiry"), "type": leg["type"],
+                             "strike": leg.get("strike"), "action": leg["action"], "qty": leg["qty"], "entry_ts": str(leg.get("entry_ts", trade.get("fill_ts", ""))).replace("T", " "),
+                             "entry_price": leg["entry"], "exit_ts": str(leg.get("exit_ts", "")).replace("T", " ") or None, "exit_price": leg.get("exit"),
+                             "reason": leg.get("reason", "open"), "gross_pnl": round(pnl, 2), "costs": round(leg.get("entry_cost", 0.0) + leg.get("exit_cost", 0.0), 2),
+                             "ltp": None if closed else leg["last"], "date": trade.get("date")})
+                if is_open and not closed:
+                    open_rows.append({"trade": trade["id"], "symbol": trade["symbol"], "expiry": trade.get("expiry") or leg.get("expiry"),
+                                      "leg": f"{leg['action']} {leg.get('label') or format(leg['strike'], 'g') + leg['type']}", "qty": leg["qty"],
+                                      "entry_price": leg["entry"], "ltp": leg["last"], "pnl": round(pnl, 2)})
+    return (pd.DataFrame(trades, columns=TRADE_COLUMNS), pd.DataFrame(legs, columns=LEG_COLUMNS + ["ltp", "date"]),
+            pd.DataFrame(open_rows, columns=["trade", "symbol", "expiry", "leg", "qty", "entry_price", "ltp", "pnl"]))
+
+
+def session_report(session_id: int, fmt: str = "xlsx", manager: Optional["ForwardManager"] = None) -> Optional[Tuple[str, bytes]]:
+    """Excel workbook or HTML page for a forward test: summary, charts, day-wise P&L, every trade and leg, open positions, settings."""
+    import pandas as pd
+
+    from .report import build_html_report, build_report
 
     with _db() as con:
         row = con.execute("SELECT * FROM forward_sessions WHERE id=?", (session_id,)).fetchone()
     if row is None:
         return None
-    state, params = json.loads(row["state_json"]), json.loads(row["params_json"])
+    state = (manager.memory_state(session_id) if manager else None) or json.loads(row["state_json"])
+    params = json.loads(row["params_json"])
     strategy = params["strategy"]
     name = strategy.get("name") or row["name"]
-    trades, legs, open_rows = [], [], []
-    for trade in state["closed"]:
-        trades.append({"trade": trade["id"], "symbol": trade["symbol"], "date": trade["date"], "expiry": trade["expiry"], "signal": trade["signal"],
-                       "entry_time": trade["fill_ts"].replace("T", " "), "exit_time": trade["exit_ts"].replace("T", " "),
-                       "legs": " | ".join(f"{l['action'][0]} {l.get('label') or format(l['strike'], 'g') + l['type']}" for l in trade["legs"]), "exit_reason": trade["exit_reason"],
-                       "gross_pnl": trade["gross_pnl"], "costs": trade["costs"], "net_pnl": trade["net_pnl"]})
-    for status, group in (("Closed", state["closed"]), ("Open", state["open"])):
-        for trade in group:
-            for leg in trade["legs"]:
-                closed = "exit" in leg
-                legs.append({"trade": trade["id"], "status": "Closed" if closed else "Open", "symbol": trade["symbol"], "expiry": trade["expiry"],
-                             "action": leg["action"], "type": leg["type"], "strike": leg["strike"], "qty": leg["qty"],
-                             "entry_time": str(leg.get("entry_ts", trade.get("fill_ts", ""))).replace("T", " "), "entry_price": leg["entry"],
-                             "exit_time": str(leg.get("exit_ts", "")).replace("T", " "), "exit_price": leg.get("exit"), "ltp": None if closed else leg["last"],
-                             "reason": leg.get("reason", "open"), "pnl": round(leg["pnl"] if closed else (1 if leg["action"] == "BUY" else -1) * (leg["last"] - leg["entry"]) * leg["qty"], 2),
-                             "costs": round(leg.get("entry_cost", 0.0) + leg.get("exit_cost", 0.0), 2)})
-                if status == "Open" and not closed:
-                    open_rows.append({"trade": trade["id"], "symbol": trade["symbol"], "leg": f"{leg['action']} {leg.get('label') or format(leg['strike'], 'g') + leg['type']}", "qty": leg["qty"],
-                                      "entry_price": leg["entry"], "ltp": leg["last"], "pnl": legs[-1]["pnl"]})
-    capital = strategy.get("capital") or state.get("capital_today") or 0.0
-    daily = pd.DataFrame([{"date": day, "pnl": pnl, "capital": capital, "limit_hit": False} for day, pnl in sorted(state["daily"].items())],
-                         columns=["date", "pnl", "capital", "limit_hit"])
-    trade_frame = pd.DataFrame(trades, columns=["trade", "symbol", "date", "expiry", "signal", "entry_time", "exit_time", "legs", "exit_reason", "gross_pnl", "costs", "net_pnl"])
-    status = row["status"]
+    trades, legs_frame, open_frame = _report_frames(state)
     margin = session_margin(params, state)
+    capital = (strategy.get("params") or {}).get("capital") or strategy.get("capital") or margin.get("margin_allocated") or 0.0
+    daily_pnl = dict(state["daily"])
+    if state.get("day") and state["day"] >= max(daily_pnl, default=""):
+        # the test's current day: realised so far plus the open legs at their last price
+        daily_pnl[state["day"]] = round(state.get("realized_today", 0.0) + sum(
+            (1 if l["action"] == "BUY" else -1) * (l["last"] - l["entry"]) * l["qty"] for p in state["open"] for l in p["legs"] if "exit" not in l), 2)
+    daily = pd.DataFrame([{"date": day, "pnl": pnl, "capital": float(capital or 0.0), "limit_hit": False} for day, pnl in sorted(daily_pnl.items())],
+                         columns=["date", "pnl", "capital", "limit_hit"])
+    status = (manager.live_status(session_id) if manager else None) or (row["status"], row["message"])
     shown = lambda value, suffix="": "Not set in the strategy" if value is None else f"{value:,.2f}{suffix}"
-    info = [("Strategy", name), ("Instruments", ", ".join(params["symbols"])), ("Live prices", row["broker"].capitalize()), ("Status", status.capitalize()),
-            ("Margin allocated today (Rs)", shown(margin["margin_allocated"])), ("Margin used now (Rs)", shown(margin["margin_used"])),
-            ("Margin utilisation now", shown(margin["margin_utilisation"], " %")),
-            ("Margin basis", "Estimated from open legs (the strategy sets no margin)" if margin.get("margin_basis") == "estimated" else "Strategy margin settings"),
-            ("Started", row["created_at"].replace("T", " ")), ("Last update", row["updated_at"].replace("T", " ")),
-            ("Open trades", len(state["open"])), ("Closed trades", len(state["closed"])), ("Net P&L now (Rs)", net_pnl(state)), ("Fills", "Simulated paper trades. No orders were sent.")]
-    content = build_report(name, "Forward test report", info, strategy, daily, trade_frame, pd.DataFrame(legs), strategy.get("risk_free_pct", 6.0),
-                           extra_sheets={"Open positions": pd.DataFrame(open_rows, columns=["trade", "symbol", "leg", "qty", "entry_price", "ltp", "pnl"])})
+    kind_label = {"algo": "Algo paper test", "legs": "Manual paper trade"}.get(params.get("kind"), "Strategy paper test")
+    info = [("Test", f"#{session_id} · {row['name']}"), ("Type", kind_label), ("Instruments", ", ".join(params["symbols"])), ("Live prices", row["broker"].capitalize()),
+            ("Status", status[0].capitalize()), ("Capital", shown(float(capital) if capital else None)),
+            ("Margin used now", shown(margin["margin_used"])), ("Started", row["created_at"].replace("T", " ")), ("Last update", row["updated_at"].replace("T", " ")),
+            ("Open trades", len(state["open"])), ("Closed trades", len(state["closed"])), ("Net P&L now", f"{net_pnl(state):,.2f}"),
+            ("Fills", "Simulated paper trades. No orders were sent.")]
+    builder = build_html_report if fmt == "html" else build_report
+    content = builder(f"{name} · paper test #{session_id}", "Forward test report", info, strategy, daily, trades, legs_frame,
+                      (strategy.get("risk_free_pct") or 6.0), extra_sheets={"Open positions": open_frame})
     return name, content

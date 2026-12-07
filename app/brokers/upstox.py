@@ -9,15 +9,18 @@ import gzip
 import json
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 import httpx
 import numpy as np
 
 from ..config import cache_dir, instruments
-from .base import AuthError, Broker, BrokerError, Chain, Instruments, clean_price
+from .base import AuthError, Broker, BrokerError, Chain, Instruments, clean_price, parse_candles
 from .feeds import UpstoxFeed
 
 BASE_URL = "https://api.upstox.com/v2"
+INTRADAY_V3 = "https://api.upstox.com/v3/historical-candle/intraday/{key}/minutes/1"
+HISTORY_V3 = "https://api.upstox.com/v3/historical-candle/{key}/minutes/1/{to}/{start}"
 FEED_AUTHORIZE_URL = "https://api.upstox.com/v3/feed/market-data-feed/authorize"
 INSTRUMENT_FILE_URL = "https://assets.upstox.com/market-quote/instruments/exchange/{exchange}.json.gz"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -174,6 +177,34 @@ class UpstoxBroker(Broker):
                             "bid_qty": bid.get("quantity") if bid else None, "ask_qty": ask.get("quantity") if ask else None,
                             "change": item.get("net_change"), "oi": item.get("oi")}
         return out
+
+    def intraday_candles(self, key: str, day: str) -> List[dict]:
+        """Today's one-minute candles (read-only market data). The v3 intraday API first, the v2 one if v3 refuses."""
+        path_key = quote(key, safe="")
+        try:
+            data = self._get(INTRADAY_V3.format(key=path_key))
+        except AuthError:
+            raise
+        except BrokerError:
+            data = self._get(f"/historical-candle/intraday/{path_key}/1minute")
+        return parse_candles((data or {}).get("candles") or [], day)
+
+    # ---- read-only history for backtests: active contracts (v3) and expired weekly contracts
+    def historical_candles(self, key: str, start: str, end: str) -> list:
+        """One-minute candle rows [timestamp, o, h, l, c, volume, oi] of an active instrument, start to end (YYYY-MM-DD)."""
+        data = self._get(HISTORY_V3.format(key=quote(key, safe=""), to=end, start=start))
+        return (data or {}).get("candles") or []
+
+    def expired_expiries(self, underlying_key: str) -> List[str]:
+        return sorted(str(x)[:10] for x in (self._get("/expired-instruments/expiries", {"instrument_key": underlying_key}) or []))
+
+    def expired_contracts(self, kind: str, underlying_key: str, expiry: str) -> list:
+        """kind "option" or "future": the contracts of an underlying that expired on `expiry`."""
+        return self._get(f"/expired-instruments/{kind}/contract", {"instrument_key": underlying_key, "expiry_date": expiry}) or []
+
+    def expired_candles(self, key: str, start: str, end: str) -> list:
+        data = self._get(f"/expired-instruments/historical-candle/{quote(key, safe='')}/1minute/{end}/{start}")
+        return (data or {}).get("candles") or []
 
     def _authorize(self) -> str:
         data = self._get(FEED_AUTHORIZE_URL) or {}

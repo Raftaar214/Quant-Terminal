@@ -105,7 +105,7 @@ def condense(rows: Iterable[dict]) -> pd.DataFrame:
                     "underlying_key": str(row.get("underlying_key") or (row["instrument_key"] if kind == "EQ" else "")),
                     "underlying_type": str(row.get("underlying_type") or ("EQUITY" if kind == "EQ" else "")),
                     "expiry": expiry, "strike": float(row.get("strike_price") or 0.0) if kind in ("CE", "PE") else 0.0,
-                    "lot_size": lot, "units_per_lot": units, "tick": float(row.get("tick_size") or 0.0)})
+                    "lot_size": lot, "units_per_lot": units, "tick": float(row.get("tick_size") or 0.0) / 100.0})   # Upstox gives paise: 5 is ₹0.05
     return pd.DataFrame(out, columns=COLUMNS)
 
 
@@ -223,7 +223,7 @@ def refresh(broker: str = "upstox", transport=None) -> Dict[str, Any]:
     name = f"instruments_{broker}_{stamp:%Y%m%d_%H%M%S}.parquet"
     folder = cache_dir()
     frame.to_parquet(folder / name, index=False)
-    meta = {"file": name, "downloaded_at": stamp.isoformat(timespec="seconds"), "rows": int(len(frame)), "source_rows": len(rows), "broker": broker}
+    meta = {"file": name, "downloaded_at": stamp.isoformat(timespec="seconds"), "rows": int(len(frame)), "source_rows": len(rows), "broker": broker, "tick_unit": "rupee"}
     _meta_path(broker).write_text(json.dumps(meta), encoding="utf-8")
     removed = 0
     previous = [p for p in folder.glob(f"instruments_{broker}_*.parquet") if p.name != name]
@@ -258,6 +258,8 @@ def _frame(broker: str = "upstox") -> pd.DataFrame:
         cached = _cache.get(broker)
         if cached is None or cached["file"] != path.name:
             frame = pd.read_parquet(path)
+            if broker == "upstox" and (_meta(broker) or {}).get("tick_unit") != "rupee":
+                frame["tick"] = frame["tick"] / 100.0      # saved before ticks were converted from paise
             frame["_text"] = (frame["symbol"] + " " + frame["name"]).str.upper()
             cached = {"file": path.name, "frame": frame}
             _cache[broker] = cached

@@ -91,6 +91,7 @@ tr.click:hover td { background: var(--well); }
 .gain { color: var(--gain); }
 .loss { color: var(--loss); }
 .muted { color: var(--muted); }
+.hide-live tr.live-row { display: none; }
 .small { font-size: 13px; }
 
 .notice { border-left: 5px solid var(--harbor-line); background: var(--well); padding: 10px 14px; margin-bottom: 14px; border-radius: 0 3px 3px 0; }
@@ -220,3 +221,35 @@ button.icon-only { padding: 4px 6px; }
 .leg-table input.price { width: 74px; }
 .leg-table td.token { min-width: 0; white-space: nowrap; }
 .leg-table button.icon-only { padding: 3px 4px; }
+
+/* algo strategies */
+.algo-group { border: 1px solid var(--line); border-radius: 4px; padding: 8px 12px 12px; margin: 0 0 12px; }
+.algo-group legend { font-weight: 600; padding: 0 6px; }
+.algo-more { margin-bottom: 12px; }
+.algo-more summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
+.stats-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px 16px; }
+.stats-grid div { display: flex; flex-direction: column; }
+.stats-grid span { font-size: 13px; color: var(--muted); }
+.analysis-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-top: 10px; }
+.analysis-cols h3 { margin: 0 0 4px; font-size: 16px; }
+table.checks { width: 100%; border-collapse: collapse; font-size: 14px; }
+table.checks td { padding: 3px 6px; border-bottom: 1px solid var(--line); }
+table.checks tr.pass td:first-child, td.pass { background: var(--gain-wash); }
+table.checks tr.fail td:first-child, td.fail { background: var(--loss-wash); }
+.ok-mark { font-weight: 700; display: inline-block; min-width: 1em; text-align: center; }
+.ok-mark.pass { color: var(--gain); }
+.ok-mark.fail { color: var(--loss); }
+.ok-mark.na { color: var(--muted); }
+table.chain, table.scan { font-size: 13px; }
+table.chain th, table.chain td, table.scan th, table.scan td { padding: 4px 6px; white-space: nowrap; }
+table.chain td.pick { background: var(--warn-wash); }
+table.chain tr.atm td { border-top: 2px solid var(--saffron); border-bottom: 2px solid var(--saffron); }
+table.chain .strike { background: var(--well); font-weight: 600; text-align: center; }
+table.chain .ce-head, table.chain .pe-head { text-align: center; }
+table.scan tr.chosen td { background: var(--gain-wash); font-weight: 600; }
+table.scan tr.fail-row td:first-child { color: var(--loss); }
+tr.detail-row td { background: var(--well); }
+tr.detail-row summary { cursor: pointer; font-size: 14px; }
+.day-bar { display: inline-block; height: 10px; border-radius: 2px; min-width: 2px; }
+.day-bar.pass { background: var(--gain); } .day-bar.fail { background: var(--loss); }
+button.sq-leg { min-height: 28px; padding: 2px 10px; font-size: 13px; white-space: nowrap; }

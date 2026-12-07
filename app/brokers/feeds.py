@@ -10,14 +10,19 @@ from typing import Callable, Iterable, List, Optional, Set, Tuple
 
 import websocket
 
-# A tick is (key, last price) or (key, last price, best bid, best ask). Bid and ask are None when not sent.
+# A tick is (key, last price, best bid, best ask, extra). Bid and ask are None when not sent. extra holds what else the
+# feed sent: volume traded today ("volume"), open interest ("oi") and the quantity at the best bid and ask ("bid_qty",
+# "ask_qty") and the exchange time of the last trade in epoch milliseconds ("ltt"). Volume and open interest are in the
+# feed's own units (quantity for Upstox and Angel One F&O).
 Tick = Tuple
 ANGEL_URL = "wss://smartapisocket.angelone.in/smart-stream"
 ANGEL_PACKET = struct.Struct("<BB25sqqq")
 ANGEL_LEVEL = struct.Struct("<hqqh")          # SnapQuote best-five entry: buy (1) or sell (0), quantity, price, orders
 ANGEL_DEPTH_AT, ANGEL_SNAP_SIZE = 147, 347
+ANGEL_VOLUME_AT, ANGEL_OI_AT = 67, 131        # volume traded today and open interest, int64, in Quote and SnapQuote
 ANGEL_DIVISOR = {13: 1e7}                     # currency prices come in units of 1e-7 rupee; every other segment in paise
-UPSTOX_FULL_LIMIT = 1500                      # Upstox allows up to 2000 instruments in full mode on one connection
+UPSTOX_FULL_LIMIT = 1500
+PLAUSIBLE_MS = 10 ** 12                       # a trade time in epoch milliseconds is after 2001; smaller values are not times                      # Upstox allows up to 2000 instruments in full mode on one connection
 
 
 def _varint(data: bytes, at: int) -> Tuple[int, int]:
@@ -58,36 +63,90 @@ def _ltp(ltpc: bytes) -> Optional[float]:
     return None
 
 
-def _quote(quote: bytes) -> Tuple[Optional[float], Optional[float]]:
-    """Best bid and ask prices of a Quote. The prices are its two double fields, bid first, in both feed versions."""
-    prices = [struct.unpack("<d", value)[0] for _, value in _fields(quote) if isinstance(value, bytes) and len(value) == 8]
+def _ltpc(ltpc: bytes) -> Tuple[Optional[float], Optional[int]]:
+    """(last price, last trade time in epoch milliseconds) of an LTPC message: ltp=1, ltt=2."""
+    price = stamp = None
+    for number, value in _fields(ltpc):
+        if number == 1 and isinstance(value, bytes) and len(value) == 8:
+            price = struct.unpack("<d", value)[0]
+        elif number == 2 and isinstance(value, int):
+            stamp = value
+    return price, stamp
+
+
+def _quote_full(quote: bytes) -> Tuple[Optional[float], Optional[float], Optional[int], Optional[int]]:
+    """Best bid, ask and their quantities from a Quote. The prices are its two double fields, bid first, in both feed
+    versions. v3 is bidQ=1, bidP=2, askQ=3, askP=4; v2 is bq=1, bp=2, bno=3, aq=4, ap=5."""
+    prices, counts, doubles = [], {}, set()
+    for number, value in _fields(quote):
+        if isinstance(value, bytes) and len(value) == 8:
+            prices.append(struct.unpack("<d", value)[0])
+            doubles.add(number)
+        elif isinstance(value, int):
+            counts[number] = value
     clean = lambda v: v if v is not None and v > 0 else None
-    return (clean(prices[0]) if prices else None), (clean(prices[1]) if len(prices) > 1 else None)
+    bid, ask = (clean(prices[0]) if prices else None), (clean(prices[1]) if len(prices) > 1 else None)
+    bid_qty = counts.get(1)
+    ask_qty = counts.get(3) if 4 in doubles else counts.get(4)
+    return bid, ask, (bid_qty if bid else None), (ask_qty if ask else None)
+
+
+def _quote(quote: bytes) -> Tuple[Optional[float], Optional[float]]:
+    return _quote_full(quote)[:2]
+
+
+def _double(value) -> Optional[float]:
+    return struct.unpack("<d", value)[0] if isinstance(value, bytes) and len(value) == 8 else None
+
+
+def _feed_all(feed: bytes) -> Tuple[Optional[float], Optional[float], Optional[float], dict]:
+    """(last price, best bid, best ask, extra) of one Feed message."""
+    ltp = bid = ask = traded = None
+    extra: dict = {}
+
+    def depth(quote: bytes) -> None:
+        nonlocal bid, ask
+        bid, ask, bid_qty, ask_qty = _quote_full(quote)
+        if bid_qty is not None:
+            extra["bid_qty"] = bid_qty
+        if ask_qty is not None:
+            extra["ask_qty"] = ask_qty
+
+    for number, value in _fields(feed):
+        if number == 1:                                  # ltpc only
+            ltp, traded = _ltpc(value)
+        elif number == 2:                                # fullFeed: marketFF (ltpc, marketLevel, greeks, ohlc, atp, vtt, oi, ...) or indexFF
+            for kind, inner in _fields(value):
+                for field, item in _fields(inner):
+                    if field == 1:
+                        ltp, traded = _ltpc(item)
+                    elif field == 2 and kind == 1:       # marketLevel: repeated Quote, best level first
+                        for level, quote in _fields(item):
+                            if level == 1:
+                                depth(quote)
+                                break
+                    elif field == 6 and kind == 1 and isinstance(item, int):
+                        extra["volume"] = float(item)
+                    elif field == 7 and kind == 1 and _double(item) is not None:
+                        extra["oi"] = _double(item)
+        elif number == 3:                                # firstLevelWithGreeks: ltpc, firstDepth, greeks, vtt, oi, iv
+            for field, item in _fields(value):
+                if field == 1:
+                    ltp, traded = _ltpc(item)
+                elif field == 2:
+                    depth(item)
+                elif field == 4 and isinstance(item, int):
+                    extra["volume"] = float(item)
+                elif field == 5 and _double(item) is not None:
+                    extra["oi"] = _double(item)
+    if traded and traded > PLAUSIBLE_MS:
+        extra["ltt"] = traded                            # exchange time of the last trade: one-minute candles are built by it
+    return ltp, bid, ask, extra
 
 
 def _feed_values(feed: bytes) -> Tuple[Optional[float], Optional[float], Optional[float]]:
     """(last price, best bid, best ask) of one Feed message."""
-    ltp = bid = ask = None
-    for number, value in _fields(feed):
-        if number == 1:                                  # ltpc only
-            ltp = _ltp(value)
-        elif number == 2:                                # fullFeed: marketFF (ltpc, marketLevel, ...) or indexFF (ltpc, ...)
-            for kind, inner in _fields(value):
-                for field, item in _fields(inner):
-                    if field == 1:
-                        ltp = _ltp(item)
-                    elif field == 2 and kind == 1:       # marketLevel: repeated Quote, best level first
-                        for level, quote in _fields(item):
-                            if level == 1:
-                                bid, ask = _quote(quote)
-                                break
-        elif number == 3:                                # firstLevelWithGreeks: ltpc, firstDepth, ...
-            for field, item in _fields(value):
-                if field == 1:
-                    ltp = _ltp(item)
-                elif field == 2:
-                    bid, ask = _quote(item)
-    return ltp, bid, ask
+    return _feed_all(feed)[:3]
 
 
 def _feed_price(feed: bytes) -> Optional[float]:
@@ -99,37 +158,43 @@ def decode_upstox(frame: bytes) -> List[Tick]:
     for number, entry in _fields(frame):
         if number != 2:
             continue
-        key, values = None, (None, None, None)
+        key, values = None, (None, None, None, {})
         for field, value in _fields(entry):
             if field == 1:
                 key = value.decode("utf-8")
             elif field == 2:
-                values = _feed_values(value)
-        price, bid, ask = values
+                values = _feed_all(value)
+        price, bid, ask, extra = values
         if key and price is not None and price > 0:
-            ticks.append((key, price, bid, ask))
+            ticks.append((key, price, bid, ask, extra))
     return ticks
 
 
 def decode_angel(frame: bytes) -> List[Tick]:
     if len(frame) < ANGEL_PACKET.size:
         return []
-    mode, exchange, token, _, _, price = ANGEL_PACKET.unpack_from(frame)
+    mode, exchange, token, _, traded, price = ANGEL_PACKET.unpack_from(frame)
     if mode not in (1, 2, 3) or price <= 0:
         return []
     name = token.split(b"\x00", 1)[0].decode("ascii")
     divisor = ANGEL_DIVISOR.get(exchange, 100.0)
     bid = ask = None
-    if mode == 3 and len(frame) >= ANGEL_SNAP_SIZE:          # SnapQuote carries the best five buy and sell levels
+    extra: dict = {}
+    if traded > PLAUSIBLE_MS:
+        extra["ltt"] = traded                                # exchange time of the tick, epoch milliseconds
+    if mode in (2, 3) and len(frame) >= ANGEL_VOLUME_AT + 8:  # Quote and SnapQuote: volume traded today
+        extra["volume"] = float(struct.unpack_from("<q", frame, ANGEL_VOLUME_AT)[0])
+    if mode == 3 and len(frame) >= ANGEL_SNAP_SIZE:          # SnapQuote carries open interest and the best five buy and sell levels
+        extra["oi"] = float(struct.unpack_from("<q", frame, ANGEL_OI_AT)[0])
         for number in range(10):
-            side, _, level, _ = ANGEL_LEVEL.unpack_from(frame, ANGEL_DEPTH_AT + number * ANGEL_LEVEL.size)
+            side, qty, level, _ = ANGEL_LEVEL.unpack_from(frame, ANGEL_DEPTH_AT + number * ANGEL_LEVEL.size)
             if level <= 0:
                 continue
             if side == 1 and bid is None:
-                bid = level / divisor
+                bid, extra["bid_qty"] = level / divisor, int(qty)
             elif side == 0 and ask is None:
-                ask = level / divisor
-    return [(f"{exchange}|{name}", price / divisor, bid, ask)]
+                ask, extra["ask_qty"] = level / divisor, int(qty)
+    return [(f"{exchange}|{name}", price / divisor, bid, ask, extra)]
 
 
 class TickFeed:

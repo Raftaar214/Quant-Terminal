@@ -1,0 +1,7 @@
+upstox_token.txt
+settings.json
+logs/
+build/
+dist/
+for_rajeev/OptionAlarm.exe
+__pycache__/

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import io
 import itertools
+from datetime import date
 import math
 import os
+import re
 import threading
 import time
 import webbrowser
@@ -23,7 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import __version__, analytics, code_runner, instrument_file, jobs, legs, manual, marketdata, network, paper, readymade, secure_store, strategy_library
+from . import __version__, algo_backtest, algos, analytics, code_runner, instrument_file, jobs, legs, manual, marketdata, network, paper, readymade, secure_store, strategy_library
 from .brokers import AuthError, BrokerError, create_broker
 from .config import DEFAULT_COST_RATES, PROJECT_ROOT, instruments, load_settings, save_settings
 from .costs import validate_rates
@@ -259,9 +261,13 @@ def _excel(content: bytes, name: str) -> Response:
     return Response(content, media_type=XLSX, headers={"Content-Disposition": f'attachment; filename="{slug}.xlsx"'})
 
 
-@app.get("/api/backtests/{job_id}/report.xlsx")
-def backtest_report(job_id: int) -> Response:
-    from .report import build_report
+def _html(content: bytes, name: str) -> Response:
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_") or "report"
+    return Response(content, media_type="text/html; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{slug}.html"'})
+
+
+def _backtest_report(job_id: int, fmt: str) -> Response:
+    from .report import build_html_report, build_report
 
     job = _job(job_id)
     if job["status"] != "done":
@@ -269,14 +275,31 @@ def backtest_report(job_id: int) -> Response:
     params = jobs.job_params(job_id)
     strategy = params["strategy"]
     rates = params.get("cost_rates") or {}
-    info = [("Strategy", job["name"]), ("Dates", f"{job['date_from']} to {job['date_to']}"), ("Instruments", ", ".join(job["symbols"])),
-            ("Backtest run", job_id), ("Finished", (job["finished_at"] or "").replace("T", " ")),
-            ("Margin basis", "Estimated from open legs (the strategy sets no margin)" if (job["metrics"] or {}).get("margin_basis") == "estimated" else "Strategy margin settings")]
+    metrics = job["metrics"] or {}
+    info = [("Run", f"#{job_id}"), ("Instruments", ", ".join(job["symbols"])), ("Dates asked", f"{job['date_from']} → {job['date_to']}"),
+            ("Finished", (job["finished_at"] or "").replace("T", " ")),
+            ("Capital", f"average ₹{metrics['capital']:,.0f}" if metrics.get("capital") else "not set"),
+            ("Margin basis", "Estimated from open legs (the strategy sets no margin)" if metrics.get("margin_basis") == "estimated" else "Strategy margin settings"),
+            ("Risk-free rate (Sharpe/Sortino)", f"{strategy.get('risk_free_pct', 6.0):g}%")]
     info += [(f"{segment.replace('_', ' ').capitalize()} cost buy / sell %", f"{values.get('buy')} / {values.get('sell')}") for segment, values in rates.items()]
-    content = build_report(job["name"], "Backtest report", info, strategy, jobs.read_frame(job_id, "daily"), jobs.read_frame(job_id, "trades"),
-                           jobs.read_frame(job_id, "legs"), strategy.get("risk_free_pct", 6.0), metrics=job["metrics"],
-                           extra_sheets={"Skipped entries": jobs.read_frame(job_id, "skips")})
-    return _excel(content, f"{job['name']}_backtest_{job_id}")
+    builder = build_html_report if fmt == "html" else build_report
+    content = builder(f"{job['name']} · run #{job_id}", "Backtest report", info, strategy, jobs.read_frame(job_id, "daily"), jobs.read_frame(job_id, "trades"),
+                      jobs.read_frame(job_id, "legs"), strategy.get("risk_free_pct", 6.0), metrics=job["metrics"],
+                      extra_sheets={"Skipped entries": jobs.read_frame(job_id, "skips")})
+    name = f"{job['name']}_backtest_{job_id}"
+    return _html(content, name) if fmt == "html" else _excel(content, name)
+
+
+@app.get("/api/backtests/{job_id}/report.xlsx")
+def backtest_report(job_id: int) -> Response:
+    """Excel report: summary with charts, daily, trades, legs, monthly, weekly, yearly and parameters."""
+    return _backtest_report(job_id, "xlsx")
+
+
+@app.get("/api/backtests/{job_id}/report.html")
+def backtest_report_html(job_id: int) -> Response:
+    """The same report as one HTML page that opens offline in any browser."""
+    return _backtest_report(job_id, "html")
 
 
 @app.post("/api/backtests/{job_id}/cancel")
@@ -597,6 +620,97 @@ def create_leg_trade(body: LegTradeRequest) -> Dict[str, Any]:
     return {"id": session_id}
 
 
+class AlgoRequest(BaseModel):
+    algo: str = Field(min_length=1, max_length=20)
+    segment: str = Field(min_length=1, max_length=20)
+    underlying: str = Field(min_length=1, max_length=40)
+    params: Dict[str, Any] = Field(default_factory=dict)
+    name: Optional[str] = Field(None, max_length=80)
+    broker: Optional[str] = None
+
+
+@app.get("/api/algos")
+def algo_list(segment: str = "NSE_FO") -> List[Dict[str, Any]]:
+    """The algo strategies with every editable parameter and its default for this segment."""
+    return algos.describe(segment)
+
+
+@app.post("/api/forward/algo")
+def create_algo_test(body: AlgoRequest) -> Dict[str, Any]:
+    """Start an algo paper test (scalper, opening range breakout or mother candle) on live prices. No order is sent to the broker."""
+    broker = _leg_broker(body.broker)
+    _broker_ready(broker)
+    plan = algos.build_plan(body.algo, body.segment, body.underlying, body.params, broker, body.name or "")
+    session_id = manager.create(plan["name"], broker, plan, plan["underlyings"], load_settings()["cost_rates"], None, kind="algo")
+    return {"id": session_id}
+
+
+class AlgoBacktestRequest(AlgoRequest):
+    date_from: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    date_to: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    spread: float = Field(0.3, ge=0, le=20)
+
+
+@app.post("/api/algos/backtest")
+def algo_backtest_run(body: AlgoBacktestRequest) -> Dict[str, Any]:
+    """Backtest an algo's settings on Upstox one-minute history (read-only market data, cached after the first run)."""
+    broker = _leg_broker(body.broker)
+    if broker != "upstox":
+        raise HTTPException(422, "Algo backtests use Upstox history, including expired weekly options. Select Upstox in Settings to run one.")
+    _broker_ready(broker)
+    if body.date_from > body.date_to:
+        raise HTTPException(422, "From date must not be after the to date")
+    if (date.fromisoformat(body.date_to) - date.fromisoformat(body.date_from)).days > 120:
+        raise HTTPException(422, "Backtest at most 120 days at a time")
+    params = algos.validate(body.algo, body.params, body.segment)
+    history = algo_backtest.History(create_broker("upstox", secure_store.credentials("upstox")), "upstox", body.segment, body.underlying)
+    return algo_backtest.run(body.algo, params, history, body.date_from, body.date_to, spread=body.spread)
+
+
+@app.post("/api/forward/{session_id}/squareoff")
+def forward_square_off(session_id: int) -> Dict[str, Any]:
+    """Sell a running algo test's open position at the bid now. The test keeps running for its next trade."""
+    if session_id not in manager._sessions:
+        raise HTTPException(404, "No running algo test with this id")
+    if not manager.square_off_session(session_id):
+        raise HTTPException(409, "There is no open position to square off")
+    return {"squared_off": True}
+
+
+@app.post("/api/forward/{session_id}/legs/{leg_id}/squareoff")
+def forward_square_off_leg(session_id: int, leg_id: str) -> Dict[str, Any]:
+    """Close one open leg of a running paper test at its bid (bought leg) or ask (sold leg). The test keeps running."""
+    if not re.fullmatch(r"\d+-\d+", leg_id):
+        raise HTTPException(422, "A leg id looks like 3-0: the position number and the leg number")
+    try:
+        return manager.square_off_leg(session_id, leg_id)
+    except KeyError:
+        raise HTTPException(404, "No running test with this id") from None
+    except LookupError:
+        raise HTTPException(409, "This leg is not open any more") from None
+
+
+class AlgoParamsUpdate(BaseModel):
+    params: Dict[str, Any] = Field(min_length=1)
+
+
+@app.put("/api/forward/{session_id}/params")
+def forward_params(session_id: int, body: AlgoParamsUpdate) -> Dict[str, Any]:
+    """Change exit and risk settings (profit booking, loss cap, daily loss ...) of a running algo test."""
+    params = manager.update_algo_params(session_id, body.params)
+    if params is None:
+        raise HTTPException(404, "No running algo test with this id")
+    return {"params": params}
+
+
+@app.post("/api/forward/{session_id}/halt")
+def forward_halt(session_id: int) -> Dict[str, Any]:
+    """Kill switch of a running algo test: close its paper position and take no more entries today."""
+    if not manager.halt_session(session_id):
+        raise HTTPException(404, "No running algo test with this id")
+    return {"halted": True}
+
+
 @app.delete("/api/forward/{session_id}")
 def forward_delete(session_id: int) -> Dict[str, Any]:
     if not manager.delete_session(session_id):
@@ -614,16 +728,28 @@ def forward_session(session_id: int) -> Dict[str, Any]:
     session = paper.get_session(session_id, manager)
     if session is None:
         raise HTTPException(404, "Forward test was not found")
+    if session.get("kind") == "algo":
+        session["chain"] = manager.algo_live(session_id)
     return session
 
 
 @app.get("/api/forward/{session_id}/report.xlsx")
 def forward_report(session_id: int) -> Response:
-    result = paper.session_report(session_id)
+    result = paper.session_report(session_id, "xlsx", manager)
     if result is None:
         raise HTTPException(404, "Forward test was not found")
     name, content = result
     return _excel(content, f"{name}_forward_{session_id}")
+
+
+@app.get("/api/forward/{session_id}/report.html")
+def forward_report_html(session_id: int) -> Response:
+    """A running or finished paper test as one HTML page: charts, day-wise P&L, every trade and the open positions."""
+    result = paper.session_report(session_id, "html", manager)
+    if result is None:
+        raise HTTPException(404, "Forward test was not found")
+    name, content = result
+    return _html(content, f"{name}_forward_{session_id}")
 
 
 @app.websocket("/api/forward/{session_id}/live")

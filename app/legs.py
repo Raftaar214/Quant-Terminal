@@ -246,6 +246,15 @@ class LegSession:
                 self._close_leg(moment, leg, leg["last"], reason)
         self._archive(moment)
 
+    def square_off_leg(self, moment: datetime, position: dict, number: int, price: Optional[float]) -> float:
+        """Close one leg by hand at the given bid (bought leg) or ask (sold leg), else at its last price."""
+        from .paper import leg_square_off_text
+        leg = position["legs"][number]
+        self._close_leg(moment, leg, price if price else leg["last"], "manual_square_off")
+        self.log(moment, "square_off", leg_square_off_text(leg, bool(price)))
+        self._archive(moment)
+        return leg["exit"]
+
     def _archive(self, moment: datetime) -> None:
         still = []
         for position in self.state["open"]:

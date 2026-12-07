@@ -1,0 +1,247 @@
+//@version=6
+// Inside Candle Box Breakout - strategy for TradingView (made for NIFTY spot, works on any symbol and timeframe).
+//
+// Box: a candle is the mother. Every next candle that stays inside the mother (by body, or by high/low) counts as an
+// inside candle. The first candle that is not inside becomes the new mother. A box is ready once it has the minimum
+// number of inside candles.
+//
+// Entry, two ways ("Entry on"):
+//   Candle closes outside the box (default): a later candle CLOSES above the box -> BUY, closes below the box -> SELL.
+//     The order fills at the next candle's open (the price you get live right after that close).
+//     "Outside" = beyond the box high/low (highest high and lowest low of all box candles), or beyond the mother
+//     candle's body, or beyond the last box candle's high/low.
+//   Price breaks the level (stop order): the LAST box candle decides the side - green -> BUY when price goes above its
+//     high (or the box high), red -> SELL when price goes below its low (or the box low), a doji gives no setup.
+// Stop: the other side of the box, the last box candle's other end, the breakout candle's other end, or the middle of
+// the box. Target: risk x "Target = risk x" (1 = 1:1, 2 = 1:2 ...).
+// A ready box waits until it breaks (a stop-order setup is also dropped when its stop level breaks first), or only for
+// the next N candles. A newer ready box replaces the waiting one. Nothing waits past the entry time or into a new day.
+// The candles are the chart's: put the chart on 3, 5, 10, 15 minutes (or any timeframe) to test that timeframe.
+// Charges: Properties > Commission (default 0.0297% per order = the average of buy 0.004525% and sell 0.054685%).
+// Quantity: 65 per trade by default (Properties > Order size).
+
+strategy("Inside Candle Box Breakout", shorttitle="BoxBreak", overlay=true,
+     initial_capital=1000000, default_qty_type=strategy.fixed, default_qty_value=65,
+     commission_type=strategy.commission.percent, commission_value=0.0297, slippage=0, pyramiding=0,
+     max_boxes_count=500, max_lines_count=500, max_labels_count=500, margin_long=0, margin_short=0)
+
+// ----------------------------------------------------------------------------------------------------------- inputs
+G_BOX = "Box"
+minInside  = input.int(3, "Minimum inside candles", minval=1, group=G_BOX)
+insideMode = input.string("Body", "A candle is inside when its", options=["Body", "High and low"], group=G_BOX, tooltip="Body = open/close inside the mother's open/close (your indicator's default). High and low = the whole candle with wicks inside the mother's high/low.")
+resetDaily = input.bool(true, "Start new boxes every day", group=G_BOX)
+
+G_ENTRY = "Entry"
+entryType  = input.string("Candle closes outside the box", "Entry on", options=["Candle closes outside the box", "Price breaks the level (stop order)"], group=G_ENTRY)
+closeLevel = input.string("Box high/low", "Close outside of", options=["Box high/low", "Mother body", "Last candle high/low"], group=G_ENTRY, tooltip="Used with 'Candle closes outside the box'. Box high/low = the highest high and lowest low of every box candle.")
+entryLevel = input.string("Last candle high/low", "Stop order at a break of", options=["Last candle high/low", "Box high/low"], group=G_ENTRY, tooltip="Used with 'Price breaks the level (stop order)'.")
+direction  = input.string("Both", "Trade", options=["Both", "Buy only", "Sell only"], group=G_ENTRY)
+waitMode   = input.string("Until it breaks", "Box waits", options=["Until it breaks", "Next N candles"], group=G_ENTRY)
+waitBars   = input.int(3, "N candles", minval=1, group=G_ENTRY, tooltip="Used when 'Box waits' is 'Next N candles': the breakout must come within this many candles after the last box candle.")
+firstOnly  = input.bool(false, "Only the first trade of the day", group=G_ENTRY)
+onePerBox  = input.bool(false, "Only one trade per box", group=G_ENTRY)
+
+G_EXIT = "Stop loss and target"
+stopMode = input.string("Box other side", "Stop loss at", options=["Box other side", "Last candle other end", "Breakout candle other end", "Box middle"], group=G_EXIT, tooltip="Breakout candle = the candle that closed outside the box. With stop-order entry it is not known yet, so the last box candle's other end is used.")
+rr       = input.float(1.0, "Target = risk x", minval=0.1, step=0.25, group=G_EXIT, tooltip="1 = 1:1, 1.5 = 1:1.5, 2 = 1:2, 3 = 1:3")
+
+G_TIME = "Time (IST)"
+entryFrom = input.int(915, "Entries from (HHMM)", minval=0, maxval=2359, group=G_TIME)
+entryTo   = input.int(1500, "Entries until (HHMM)", minval=0, maxval=2359, group=G_TIME)
+useSqOff  = input.bool(true, "Square off every day", group=G_TIME)
+sqOffAt   = input.int(1515, "Square off at (HHMM)", minval=0, maxval=2359, group=G_TIME)
+
+G_SHOW = "Display"
+showBoxes  = input.bool(true, "Show boxes", group=G_SHOW)
+showLevels = input.bool(true, "Show entry, stop and target lines", group=G_SHOW)
+
+// ----------------------------------------------------------------------------------------------------------- helpers
+TZ = "Asia/Kolkata"
+hhmm(int x) => math.floor(x / 100) * 60 + x % 100
+minuteOf(int t) => hour(t, TZ) * 60 + minute(t, TZ)
+
+closeMode = entryType == "Candle closes outside the box"
+fromM  = hhmm(entryFrom)
+toM    = hhmm(entryTo)
+sqM    = hhmm(sqOffAt)
+endM   = minuteOf(time_close)                // the next candle starts here
+newDay = bar_index == 0 or dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+sqNow  = useSqOff and endM >= sqM
+
+candTop = insideMode == "Body" ? math.max(open, close) : high
+candBot = insideMode == "Body" ? math.min(open, close) : low
+
+// ----------------------------------------------------------------------------------------------------------- state
+var float mTop   = na      // mother top and bottom (body or high/low)
+var float mBot   = na
+var float mbTop  = na      // mother body
+var float mbBot  = na
+var int   mIdx   = na      // bar of the mother = id of the box
+var int   nIn    = 0       // inside candles so far
+var float bHi    = na      // highest high and lowest low of every candle of the box (mother included)
+var float bLo    = na
+var box   curBox = na
+
+var bool  armed   = false  // close entry: the ready box that waits for a close outside it
+var float aUp     = na
+var float aDn     = na
+var float aHi     = na
+var float aLo     = na
+var float aLastHi = na
+var float aLastLo = na
+var int   aArm    = na
+var int   aBox    = na
+
+var int   pSide  = 0       // stop-order entry: waiting setup, 1 buy, -1 sell, 0 none
+var float pLevel = na
+var float pStop  = na      // also the stop of a close entry until it fills
+var int   pArm   = na
+var int   pBox   = na
+
+var float tStop  = na      // the open trade's stop
+var int   tradesToday = 0
+var int   seen        = 0
+var int   lastBox     = na
+
+// a new day: nothing waits from yesterday
+if newDay
+    tradesToday := 0
+    pSide := 0
+    armed := false
+    if resetDaily
+        mTop := na
+        mBot := na
+        mIdx := na
+        nIn := 0
+        curBox := na
+
+// an order filled on this candle
+total = strategy.closedtrades + strategy.opentrades
+if total > seen
+    tradesToday += total - seen
+    seen := total
+    lastBox := pBox
+    tStop := pStop
+    pSide := 0
+
+// the waiting stop-order setup is dropped by this candle
+if pSide != 0
+    voided  = pSide == 1 ? low < pStop : high > pStop
+    crossed = pSide == 1 ? high > pLevel : low < pLevel
+    expired = waitMode == "Next N candles" and bar_index >= pArm + waitBars
+    if voided or expired or (crossed and strategy.position_size != 0) or endM >= toM
+        pSide := 0
+
+isInside = not na(mTop) and candTop <= mTop and candBot >= mBot
+
+// close entry: a candle that is not part of the ready box closes beyond it
+int   goSide = 0
+float goStop = na
+if closeMode and armed and not (isInside and mIdx == aBox)
+    up = close > aUp
+    dn = close < aDn
+    if (waitMode == "Next N candles" and bar_index > aArm + waitBars) or endM >= toM
+        armed := false
+    else if up or dn
+        armed := false
+        side = up ? 1 : -1
+        stp  = stopMode == "Box other side" ? (side == 1 ? aLo : aHi) : stopMode == "Last candle other end" ? (side == 1 ? aLastLo : aLastHi) : stopMode == "Breakout candle other end" ? (side == 1 ? low : high) : (aHi + aLo) / 2
+        allowed = direction == "Both" or (direction == "Buy only" and side == 1) or (direction == "Sell only" and side == -1)
+        limitOk = not (firstOnly and tradesToday > 0) and not (onePerBox and aBox == lastBox)
+        if allowed and limitOk and strategy.position_size == 0 and endM >= fromM and (close - stp) * side > 0
+            goSide := side
+            goStop := stp
+            pStop  := stp
+            pBox   := aBox
+
+// box on the finished candle
+if isInside
+    nIn += 1
+    bHi := math.max(bHi, high)
+    bLo := math.min(bLo, low)
+    if showBoxes and nIn >= minInside
+        if na(curBox)
+            curBox := box.new(mIdx, bHi, bar_index, bLo, border_color=color.new(color.blue, 30), bgcolor=color.new(color.blue, 88))
+        else
+            box.set_right(curBox, bar_index)
+            box.set_top(curBox, bHi)
+            box.set_bottom(curBox, bLo)
+    if nIn >= minInside
+        if closeMode
+            armed   := true                            // a newer ready box replaces the one waiting
+            aBox    := mIdx
+            aArm    := bar_index
+            aHi     := bHi
+            aLo     := bLo
+            aLastHi := high
+            aLastLo := low
+            aUp     := closeLevel == "Box high/low" ? bHi : closeLevel == "Mother body" ? mbTop : high
+            aDn     := closeLevel == "Box high/low" ? bLo : closeLevel == "Mother body" ? mbBot : low
+        else if close != open
+            side  = close > open ? 1 : -1
+            level = entryLevel == "Last candle high/low" ? (side == 1 ? high : low) : (side == 1 ? bHi : bLo)
+            stp   = stopMode == "Box other side" ? (side == 1 ? bLo : bHi) : stopMode == "Box middle" ? (bHi + bLo) / 2 : (side == 1 ? low : high)
+            pSide := 0                                 // a newer setup replaces the one waiting
+            allowed = direction == "Both" or (direction == "Buy only" and side == 1) or (direction == "Sell only" and side == -1)
+            limitOk = not (firstOnly and tradesToday > 0) and not (onePerBox and mIdx == lastBox)
+            if allowed and limitOk and (level - stp) * side > 0
+                pSide  := side
+                pLevel := level
+                pStop  := stp
+                pArm   := bar_index
+                pBox   := mIdx
+else
+    mTop  := candTop
+    mBot  := candBot
+    mbTop := math.max(open, close)
+    mbBot := math.min(open, close)
+    mIdx  := bar_index
+    nIn   := 0
+    bHi   := high
+    bLo   := low
+    curBox := na
+
+// square off
+if sqNow
+    pSide := 0
+    goSide := 0
+    strategy.close_all(comment="Square off", immediately=true)
+
+// orders for the next candle
+strategy.cancel("Buy")
+strategy.cancel("Sell")
+if goSide == 1
+    strategy.entry("Buy", strategy.long)
+    strategy.exit("Buy exit", "Buy", stop=goStop, limit=close + rr * (close - goStop))
+if goSide == -1
+    strategy.entry("Sell", strategy.short)
+    strategy.exit("Sell exit", "Sell", stop=goStop, limit=close - rr * (goStop - close))
+if not closeMode and pSide != 0 and strategy.position_size == 0 and endM >= fromM and endM < toM
+    if pSide == 1
+        strategy.entry("Buy", strategy.long, stop=pLevel)
+        strategy.exit("Buy exit", "Buy", stop=pStop, limit=pLevel + rr * (pLevel - pStop))
+    else
+        strategy.entry("Sell", strategy.short, stop=pLevel)
+        strategy.exit("Sell exit", "Sell", stop=pStop, limit=pLevel - rr * (pStop - pLevel))
+
+// an open trade: target from the real fill price
+if strategy.position_size > 0
+    avg = strategy.position_avg_price
+    strategy.exit("Buy exit", "Buy", stop=tStop, limit=avg + rr * (avg - tStop))
+if strategy.position_size < 0
+    avg = strategy.position_avg_price
+    strategy.exit("Sell exit", "Sell", stop=tStop, limit=avg - rr * (tStop - avg))
+
+// ----------------------------------------------------------------------------------------------------------- lines
+inTrade   = strategy.position_size != 0
+tAvg      = strategy.position_avg_price
+tTarget   = strategy.position_size > 0 ? tAvg + rr * (tAvg - tStop) : tAvg - rr * (tStop - tAvg)
+waitTgt   = pLevel + pSide * rr * math.abs(pLevel - pStop)
+showArmed = showLevels and closeMode and armed and not inTrade
+plot(showArmed ? aUp : na, "Buy on a close above", color=color.green, style=plot.style_linebr, linewidth=2)
+plot(showArmed ? aDn : na, "Sell on a close below", color=color.red, style=plot.style_linebr, linewidth=2)
+plot(showLevels and pSide != 0 ? pLevel : na, "Entry level", color=pSide == 1 ? color.green : color.red, style=plot.style_linebr, linewidth=2)
+plot(showLevels and pSide != 0 ? pStop : na, "Setup stop", color=color.gray, style=plot.style_linebr)
+plot(showLevels and pSide != 0 ? waitTgt : na, "Setup target", color=color.new(color.gray, 50), style=plot.style_linebr)
+plot(showLevels and inTrade ? tStop : na, "Stop loss", color=color.red, style=plot.style_linebr, linewidth=2)
+plot(showLevels and inTrade ? tTarget : na, "Target", color=color.green, style=plot.style_linebr, linewidth=2)
