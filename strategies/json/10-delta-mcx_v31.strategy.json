@@ -1,0 +1,140 @@
+{
+  "format": "bt-strategy-config",
+  "version": 1,
+  "exported_at": "2026-12-08 20:07:06",
+  "strategy": {
+    "capital": null,
+    "costs": {
+      "brokerage_per_order": 0,
+      "charges": "nse_default",
+      "fill": "bar_open",
+      "quote_delay_sec": 1,
+      "slippage_min_points": 0.05,
+      "slippage_pct": 1
+    },
+    "daily_limit": {
+      "max_loss_pct": 1
+    },
+    "data_source": "crudeoil_meru",
+    "delta_exit": {
+      "level": null,
+      "mode": "none",
+      "multiple": null
+    },
+    "entry_days": {
+      "dte": [
+        0,
+        1,
+        2
+      ]
+    },
+    "entry_filter": {
+      "atm_iv_max": null,
+      "atm_iv_min": null
+    },
+    "exit": {
+      "at": null,
+      "hold": null,
+      "hold_days": null,
+      "intraday_at": "23:15"
+    },
+    "expiry": {
+      "which": "current_week"
+    },
+    "extra_symbols": [],
+    "fill_buffer_min": 5,
+    "gift_cr": null,
+    "gift_flow": null,
+    "legs": {
+      "buy_strike": {
+        "delta": null,
+        "match": "nearest_ge",
+        "min_premium": 0,
+        "n": 0,
+        "pct": null,
+        "premium": null,
+        "rule": "atm_offset",
+        "tolerance": 5,
+        "y": 1,
+        "z": 1
+      },
+      "ce_strike": null,
+      "list": [
+        {
+          "action": "SELL",
+          "lots": 1,
+          "strike": {
+            "delta": null,
+            "match": "nearest_ge",
+            "min_premium": 0,
+            "n": 0,
+            "pct": 20,
+            "premium": null,
+            "rule": "pct_straddle",
+            "tolerance": 5,
+            "y": 1,
+            "z": 1
+          },
+          "type": "CE"
+        },
+        {
+          "action": "SELL",
+          "lots": 1,
+          "strike": {
+            "delta": null,
+            "match": "nearest_ge",
+            "min_premium": 0,
+            "n": 0,
+            "pct": 20,
+            "premium": null,
+            "rule": "pct_straddle",
+            "tolerance": 5,
+            "y": 1,
+            "z": 1
+          },
+          "type": "PE"
+        }
+      ],
+      "mid_strike": null,
+      "pe_strike": null,
+      "preset": "custom",
+      "ratio": null,
+      "side": "both",
+      "strike": null
+    },
+    "lots_per_entry": 1,
+    "margin_per_lot": null,
+    "margin_per_qty": null,
+    "margin_per_structure": [
+      500001
+    ],
+    "multi_symbol": "portfolio",
+    "name": "10 delta-mcx",
+    "orb": null,
+    "premium_trigger": null,
+    "risk_free_pct": 6,
+    "schedule": [
+      {
+        "end": "21:30",
+        "every_min": 20,
+        "start": "16:20"
+      }
+    ],
+    "stop": {
+      "amount": null,
+      "mode": "per_leg",
+      "move_after_decay_pct": null,
+      "move_to_pct": null,
+      "multiplier": 2
+    },
+    "structures": [],
+    "tags": [
+      "0 dte"
+    ],
+    "target": {
+      "k": null,
+      "mode": "none"
+    },
+    "underlying": "CRUDEOIL"
+  }
+}

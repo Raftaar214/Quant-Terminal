@@ -93,3 +93,29 @@ def save_strategy(document: Dict[str, Any]) -> Dict[str, Any]:
     payload = {"format": "bt-strategy-config", "version": 1, "strategy": {**unwrap(document), "name": name}}
     target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return {"id": f"json:{target.name}", "name": name, "created": True}
+
+
+def import_file(filename: str, document: Dict[str, Any]) -> Dict[str, Any]:
+    """An uploaded strategy file, kept as it is under its own file name (only its folder part is dropped).
+    The same settings uploaded again reuse that file; different settings get a new file and never overwrite."""
+    spec = parse_strategy(document)
+    name = Path(str(filename).replace("\\", "/")).name
+    lower = name.lower()
+    ending = ".strategy.json" if lower.endswith(".strategy.json") else ".json" if lower.endswith(".json") else None
+    if ending is None or len(name) <= len(ending):
+        raise SpecError("Choose a strategy file ending in .json")
+    stem = name[: -len(ending)]
+    folder = strategies_dir() / "json"
+    folder.mkdir(parents=True, exist_ok=True)
+    target, copy = folder / name, 2
+    while target.exists():
+        try:
+            kept = json.loads(target.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            kept = None
+        if isinstance(kept, dict) and _settings_only(kept) == _settings_only(document) and str(unwrap(kept).get("name") or "") == spec.name:
+            return {"id": f"json:{target.name}", "name": spec.name, "symbols": [s.symbol for s in spec.symbols], "created": False}
+        target, copy = folder / f"{stem}-{copy}{ending}", copy + 1
+    payload = document if isinstance(document, dict) and "strategy" in document else {"format": "bt-strategy-config", "version": 1, "strategy": unwrap(document)}
+    target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return {"id": f"json:{target.name}", "name": spec.name, "symbols": [s.symbol for s in spec.symbols], "created": True}

@@ -475,3 +475,116 @@ def test_a_low_memory_moment_does_not_stop_a_test_and_errors_are_named(workspace
     manager.pump()
     saved = paper.get_session(session_id)
     assert saved["status"] == "error" and "ValueError" in saved["message"]
+
+
+class CandleBroker(FakeBroker):
+    """Today's one-minute candles so far: flat at the usual quotes, with optional changes per (name, HH:MM)."""
+
+    def __init__(self, upto="10:05", changes=None):
+        super().__init__()
+        self.upto, self.changes, self.asked = upto, changes or {}, []
+
+    def intraday_candles(self, key, day):
+        self.asked.append(key)
+        name = key.split("|")[-1]
+        out, minute = [], datetime.fromisoformat(f"{day}T09:15")
+        while minute.strftime("%H:%M") <= self.upto:
+            label = minute.strftime("%H:%M")
+            price = 25000.0 if key == "SPOT" else quote(float(name[:-2]), name[-2:])
+            bar = {"t": label, "o": price, "h": price, "l": price, "c": price, "v": 10.0}
+            bar.update(self.changes.get((name, label), {}))
+            out.append(bar)
+            minute += timedelta(minutes=1)
+        return out
+
+
+def test_catch_up_replays_todays_missed_entries_from_candles():
+    broker = CandleBroker(upto="10:05")
+    session = paper.PaperSession(base_strategy(), ["NIFTY"], RATES)
+    keys = session.catch_up(broker, lambda: at("10:06", 0), pause=0)
+    state = session.state
+    assert "SPOT" in keys and f"{DAY}|25000CE" in keys
+    assert len(state["open"]) == 1 and state["open"][0]["signal"] == "09:20"
+    assert state["open"][0]["legs"][0]["entry_ts"] == f"{DAY}T09:21:01"           # the open of the next minute, as the live fill
+    assert state["closed_through"] == f"{DAY}T10:05:00"
+    assert any(e["kind"] == "catch_up" and "09:15" in e["text"] and "10:05" in e["text"] for e in state["events"])
+    assert not any(e["kind"] == "warning" for e in state["events"])
+
+
+def test_catch_up_takes_the_stop_inside_a_candle_and_skips_the_minute_still_forming():
+    changes = {("25000CE", "09:40"): {"h": 260.0, "c": 150.0}, ("25000CE", "10:06"): {"h": 999.0}}
+    broker = CandleBroker(upto="10:06", changes=changes)
+    session = paper.PaperSession(base_strategy(stop={"mode": "per_leg", "multiplier": 2.0}), ["NIFTY"], RATES)
+    session.catch_up(broker, lambda: at("10:06", 30), pause=0)
+    legs = {l["type"]: l for p in session.state["open"] + session.state["closed"] for l in p["legs"]}
+    assert legs["CE"]["reason"] == "stop" and legs["CE"]["exit_ts"].startswith(f"{DAY}T09:40")
+    assert "exit" not in legs["PE"]
+    assert session.state["closed_through"] == f"{DAY}T10:05:00"                 # 10:06 is not closed yet: live ticks finish it
+
+
+def test_manager_catch_up_starts_with_todays_positions_and_streams_their_keys(workspace):
+    broker, clock = CandleBroker(upto="10:05"), {"now": at("10:06", 0)}
+    manager = manager_for(workspace, broker, clock)
+    session_id = manager.create("demo", "upstox", base_strategy(), ["NIFTY"], RATES, catch_up=True)
+    manager.pump()
+    assert f"{DAY}|25000CE" in broker.feed.keys
+    state = paper.get_session(session_id, manager)
+    assert state["open_positions"] == 1
+
+
+def _leg(action, entry, last, qty=75, **extra):
+    return {"action": action, "type": "CE", "strike": 25000, "qty": qty, "entry": entry, "last": last, "entry_cost": 10.0, **extra}
+
+
+def test_pnl_splits_into_realised_and_unrealised_that_add_up_to_net():
+    state = {"closed": [{"net_pnl": 500.0}],
+             "open": [{"id": 7, "legs": [_leg("SELL", 100.0, 90.0),  # open: +750 - 10 entry cost
+                                         _leg("SELL", 50.0, 60.0, exit=60.0, exit_cost=12.0, pnl=-750.0)]}]}  # exited leg: -750 - 12 - 10
+    parts = paper.pnl_parts(state)
+    assert parts == {"realised_pnl": round(500.0 - 772.0, 2), "unrealised_pnl": 740.0}
+    assert paper.net_pnl(state) == round(parts["realised_pnl"] + parts["unrealised_pnl"], 2)
+
+
+def test_delta_checks_flag_legs_entered_outside_their_rule_without_touching_them():
+    strategy = base_strategy(legs={"preset": "custom", "list": [
+        {"action": "SELL", "type": "CE", "lots": 1, "strike": {"rule": "delta", "delta": 20, "tolerance": 5, "match": "nearest_ge"}},
+        {"action": "SELL", "type": "PE", "lots": 1, "strike": {"rule": "delta", "delta": 20, "tolerance": 5, "match": "closest"}}]})
+    spec = paper.with_symbols(paper.parse_strategy(strategy), ["NIFTY"])
+    position = {"id": 3, "structure": 0, "legs": [{"entry_delta": 0.168}, {"entry_delta": 0.168}]}
+    state = {"open": [position], "closed": [{"id": 1, "structure": 0, "legs": [{"entry_delta": 0.233}, {"entry_delta": 0.262}]}]}
+    checks = paper.delta_checks(spec, state)
+    assert checks["3-0"] == {"delta": 16.8, "rule": "15 to 25", "ok": True}
+    assert checks["3-1"] == {"delta": 16.8, "rule": "15 to 25", "ok": True}
+    assert checks["1-0"]["ok"] is True and checks["1-1"]["ok"] is False
+    assert position["legs"][0] == {"entry_delta": 0.168}
+
+
+def _held(entry, exit_=None, qty=65):
+    leg = {"action": "SELL", "type": "CE", "strike": 26000, "qty": qty, "entry": 10.0, "last": 10.0, "entry_cost": 1.0, "entry_ts": entry}
+    if exit_:
+        leg.update(exit=5.0, exit_ts=exit_, exit_cost=1.0, pnl=325.0, reason="stop")
+    return leg
+
+
+def test_peak_margin_comes_from_the_positions_held_together_on_each_day():
+    strategy = base_strategy(capital=None, margin_per_structure=[280000])
+    params = {"kind": "strategy", "strategy": strategy, "symbols": ["NIFTY"]}
+    first = {"id": 1, "symbol": "NIFTY", "expiry": "2026-12-08", "structure": 0, "fill_ts": "2026-12-08T09:21:01",
+             "legs": [_held("2026-12-08T09:21:01", "2026-12-08T10:15:00"), _held("2026-12-08T09:21:01", "2026-12-08T10:15:00")]}
+    second = {"id": 2, "symbol": "NIFTY", "expiry": "2026-12-08", "structure": 0, "fill_ts": "2026-12-08T09:31:01",
+              "legs": [_held("2026-12-08T09:31:01", "2026-12-08T09:40:00"), _held("2026-12-08T09:31:01", "2026-12-08T15:39:00")]}
+    third = {"id": 3, "symbol": "NIFTY", "expiry": "2026-12-15", "structure": 0, "fill_ts": "2026-12-15T09:21:01",
+             "legs": [_held("2026-12-15T09:21:01", "2026-12-15T11:00:00"), _held("2026-12-15T09:21:01", "2026-12-15T11:00:00")]}
+    held_on = {"id": 4, "symbol": "NIFTY", "expiry": "2026-12-15", "structure": 0, "fill_ts": "2026-12-15T10:30:01",
+               "legs": [_held("2026-12-15T10:30:01"), _held("2026-12-15T10:30:01")]}    # still open now
+    state = {"open": [held_on], "closed": [first, second, third], "spot": {}, "day": "2026-12-15", "capital_today": 0.0}
+    assert paper.margin_peaks(params, state) == {"2026-12-08": 560000.0, "2026-12-15": 560000.0}
+    capital_only = {**params, "strategy": base_strategy()}
+    assert paper.margin_peaks(capital_only, {**state, "open": [], "closed": [first]}) is not None
+
+
+def test_a_day_outside_the_entry_days_says_so_in_the_log():
+    session = paper.PaperSession(base_strategy(entry_days={"dte": [0]}), ["NIFTY"], RATES)
+    assert session._entry_allowed("2026-12-09", "2026-12-15") is False
+    session.log_no_entry_day(datetime(2026, 12, 9, 9, 15), "NIFTY", "2026-12-15", "2026-12-09")
+    assert session.state["events"][-1]["text"] == "NIFTY: no entries today. Expiry 2026-12-15 is 4 trading days away; the strategy enters 0 trading days before expiry."

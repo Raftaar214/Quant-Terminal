@@ -72,6 +72,16 @@ async def network_guard(request: Request, call_next):
     return RedirectResponse("/login", status_code=303)
 
 
+@app.middleware("http")
+async def check_page_for_changes(request: Request, call_next):
+    """The page, its script and its styles are checked with the server on every load (an unchanged file is a quick
+    304), so after an update the browser never keeps running an old copy from its cache."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.exception_handler(DataNotFound)
 async def data_not_found(_: Request, exc: DataNotFound):
     return JSONResponse({"code": "DATA_NOT_FOUND", "detail": exc.message, "missing": exc.missing}, status_code=409)
@@ -121,6 +131,7 @@ class ForwardRequest(BaseModel):
     strategy: Dict[str, Any]
     symbols: Optional[List[str]] = None
     strategy_id: Optional[str] = Field(None, max_length=200)
+    catch_up: bool = False          # fill today's entries, stops and exits from the open, from one-minute candles
 
 
 class StrategyRequest(BaseModel):
@@ -197,6 +208,16 @@ def strategy(identifier: str) -> Dict[str, Any]:
 def validate_strategy(body: StrategyRequest) -> Dict[str, Any]:
     spec = parse_strategy(body.strategy)
     return {"valid": True, "name": spec.name, "symbols": [s.symbol for s in spec.symbols], "entries_per_day": sum(len(g.times) for g in spec.groups)}
+
+
+class StrategyUpload(BaseModel):
+    filename: str = Field(min_length=1, max_length=200)
+    strategy: Dict[str, Any]
+
+
+@app.post("/api/strategies/upload")
+def upload_strategy(body: StrategyUpload) -> Dict[str, Any]:
+    return strategy_library.import_file(body.filename, body.strategy)
 
 
 @app.post("/api/strategies")
@@ -384,7 +405,7 @@ def create_forward(body: ForwardRequest) -> Dict[str, Any]:
         raise HTTPException(422, "Choose at least one configured instrument")
     if spec.code:
         code_runner.build(spec.code.file)
-    return {"id": manager.create(body.name.strip(), body.broker, body.strategy, symbols, load_settings()["cost_rates"], body.strategy_id)}
+    return {"id": manager.create(body.name.strip(), body.broker, body.strategy, symbols, load_settings()["cost_rates"], body.strategy_id, catch_up=body.catch_up)}
 
 
 class ManualForwardRequest(BaseModel):
@@ -688,6 +709,26 @@ def forward_square_off_leg(session_id: int, leg_id: str) -> Dict[str, Any]:
         raise HTTPException(404, "No running test with this id") from None
     except LookupError:
         raise HTTPException(409, "This leg is not open any more") from None
+
+
+class LegLevels(BaseModel):
+    stop: Optional[float] = None
+    target: Optional[float] = None
+
+
+@app.put("/api/forward/{session_id}/legs/{leg_id}/levels")
+def forward_leg_levels(session_id: int, leg_id: str, body: LegLevels) -> Dict[str, Any]:
+    """Set or clear (null) the stop and target price typed by hand for one open leg of a running paper test."""
+    if not re.fullmatch(r"\d+-\d+", leg_id):
+        raise HTTPException(422, "A leg id looks like 3-0: the position number and the leg number")
+    try:
+        return manager.set_leg_levels(session_id, leg_id, body.stop, body.target)
+    except KeyError:
+        raise HTTPException(404, "No running test with this id") from None
+    except LookupError:
+        raise HTTPException(409, "This leg is not open any more") from None
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
 
 
 class AlgoParamsUpdate(BaseModel):

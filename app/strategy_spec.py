@@ -601,3 +601,72 @@ def parse_strategy(document: Dict[str, Any]) -> StrategySpec:
         code=code,
         raw=raw,
     )
+
+
+def _strike_text(rule: StrikeRule) -> str:
+    if rule.rule == "delta" and rule.delta is not None:
+        if rule.tolerance is None:
+            return f"{rule.delta:g} delta (nearest)"
+        return f"{rule.delta:g} delta (taken only from {max(rule.delta - rule.tolerance, 0):g} to {rule.delta + rule.tolerance:g}, else skipped)"
+    if rule.rule == "atm_offset":
+        return "ATM" if not rule.n else f"ATM{rule.n:+d} strikes"
+    if rule.rule == "premium" and rule.premium is not None:
+        return f"premium at least {rule.premium:g}" if rule.match == "nearest_ge" else f"premium nearest {rule.premium:g}"
+    if rule.rule == "pct_straddle" and rule.pct is not None:
+        floor = f" (min premium {rule.min_premium:g})" if rule.min_premium else ""
+        side = "at least" if rule.match == "nearest_ge" else "nearest"
+        return f"premium {side} {rule.pct:g}% of the ATM straddle{floor}"
+    return rule.rule.replace("_", " ")
+
+
+def _times_text(times: Tuple[str, ...]) -> str:
+    if len(times) == 1:
+        return f"at {times[0]}"
+    steps = {to_minutes(b) - to_minutes(a) for a, b in zip(times, times[1:])}
+    if len(steps) == 1:
+        return f"{times[0]} to {times[-1]} every {steps.pop()} min ({len(times)} entries)"
+    return ", ".join(times)
+
+
+def describe(spec: StrategySpec) -> List[Tuple[str, str]]:
+    """The rules of a strategy as (label, text) rows, for the forward test page."""
+    rows: List[Tuple[str, str]] = []
+    lots = ", ".join(f"{s.symbol} {(s.lots_per_entry or spec.lots_per_entry):g} lot" for s in spec.symbols)
+    rows.append(("Instruments", lots + (" (portfolio: lots shared between instruments)" if spec.multi_symbol == "portfolio" and len(spec.symbols) > 1 else "")))
+    which = spec.expiry_which.replace("_", " ").capitalize()
+    if spec.entry_dte:
+        days = "only on expiry day" if spec.entry_dte == (0,) else f"{', '.join(str(d) for d in spec.entry_dte)} trading days before expiry"
+    elif spec.calendar_days_before_expiry is not None:
+        days = f"once, within {spec.calendar_days_before_expiry} days of expiry"
+    else:
+        days = "every day"
+    rows.append(("Days", f"{which} expiry, {days}"))
+    if spec.dynamic:
+        rows.append(("Entries", "decided minute by minute by the strategy's own trigger"))
+    for number, group in enumerate(spec.groups, 1):
+        legs = ", ".join(f"{l.action} {l.type} {_strike_text(l.strike)}" + (f" x{l.lots:g}" if l.lots != 1 else "") for l in group.legs)
+        rows.append((f"Entry {number}", f"{_times_text(group.times)}: {legs}"))
+    stop = {"none": "None", "per_leg": f"Each sold leg at {spec.stop_multiplier:g}x its entry price" if spec.stop_multiplier else "Per leg",
+            "combined": f"Sold premium at {spec.stop_multiplier:g}x the entry premium" if spec.stop_multiplier else "Combined premium",
+            "points": f"Loss of {spec.stop_amount:g} points" if spec.stop_amount else "Points", "credit_pct": f"Loss of {(spec.stop_pct or 0) * 100:g}% of the credit"}
+    rows.append(("Stop", stop.get(spec.stop_mode, spec.stop_mode)))
+    if spec.move_after_decay_pct is not None:
+        rows.append(("Stop move", f"After {spec.move_after_decay_pct:g}% decay the stop moves to {spec.move_to_pct:g}% of entry"))
+    if spec.delta_exit_mode != "none":
+        rows.append(("Delta exit", f"At {spec.delta_exit_level:g} delta" if spec.delta_exit_mode == "level" else f"At {spec.delta_exit_multiple:g}x the entry delta"))
+    target = {"none": "None", "combined_decay": f"Sold premium down to {spec.target_k:g}x entry" if spec.target_k else "Premium decay",
+              "credit_pct": f"Profit of {(spec.target_pct or 0) * 100:g}% of the credit"}
+    rows.append(("Target", target.get(spec.target_mode, spec.target_mode)))
+    exit_text = {"to_expiry": "Held to expiry, settled at intrinsic value", "intraday": f"Closed the same day at {spec.intraday_at}",
+                 "hold_days": f"Closed after {spec.hold_days} trading days at {spec.exit_at}"}
+    rows.append(("Exit", exit_text.get(spec.exit_kind, spec.exit_kind)))
+    if spec.daily_limit_pct:
+        rows.append(("Daily loss limit", f"{spec.daily_limit_pct:g}% of capital"))
+    if spec.iv_min is not None or spec.iv_max is not None:
+        rows.append(("ATM IV filter", f"{spec.iv_min if spec.iv_min is not None else '-'} to {spec.iv_max if spec.iv_max is not None else '-'}%"))
+    rows.append(("Fills", f"Next minute's first tick, slippage {spec.slippage_pct:g}% (min {spec.slippage_min_points:g} points), "
+                          f"brokerage {spec.brokerage_per_order:g} per order, entry dropped if not filled in {spec.fill_buffer_min} min"))
+    margins = [f"{s.symbol} {', '.join(f'{m:,.0f}' for m in s.margin_per_structure)} per structure" for s in spec.symbols if s.margin_per_structure]
+    if margins:
+        rows.append(("Margin", "; ".join(margins)))
+    return rows

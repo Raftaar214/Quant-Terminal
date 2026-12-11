@@ -366,7 +366,7 @@ def test_validation_rejects_bad_parameters():
         algos.validate("nope", {}, "NSE_FO")
     mcx = algos.validate("orb", {}, "MCX_FO")
     assert mcx["square_off"] == "23:15" and mcx["stt_sell_pct"] == 0.05
-    assert {a["id"] for a in algos.describe("NSE_FO")} == {"scalper", "orb", "mother"}
+    assert {a["id"] for a in algos.describe("NSE_FO")} == {"scalper", "orb", "mother", "rss"}
 
 
 # ------------------------------------------------------------------------------------------------ ORB
@@ -960,7 +960,7 @@ def test_api_creates_validates_and_halts_an_algo_test(workspace, monkeypatch):
     monkeypatch.setattr(main.secure_store, "describe", lambda name: {"id": name, "configured": True})
     with TestClient(main.app, base_url="http://localhost", client=("127.0.0.1", 50000)) as http:
         listed = http.get("/api/algos?segment=MCX_FO").json()
-        assert {a["id"] for a in listed} == {"scalper", "orb", "mother"}
+        assert {a["id"] for a in listed} == {"scalper", "orb", "mother", "rss"}
         assert next(p for p in listed[1]["params"] if p["key"] == "square_off")["default"] == "23:15"
         bad = http.post("/api/forward/algo", json={"algo": "scalper", "segment": "NSE_FO", "underlying": "NIFTY", "params": {"delta_min": 0.9}, "broker": "upstox"})
         assert bad.status_code == 422 and "Delta" in bad.json()["detail"]

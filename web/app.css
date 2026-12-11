@@ -77,10 +77,19 @@ button.big { width: 100%; min-height: 44px; font-size: 16px; }
 .upload input { position: absolute; opacity: 0; width: 1px; height: 1px; min-height: 0; }
 pre { white-space: pre-wrap; margin: 6px 0 0; font-family: var(--font-code); }
 .table-wrap { overflow-x: auto; }
+.activity-log { max-height: 340px; overflow-y: auto; border: 1px solid var(--line); border-radius: 4px; }
+.activity-log td { padding: 5px 8px; }
 table { border-collapse: collapse; width: 100%; font-size: 14px; }
 th { text-align: left; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line); padding: 6px 8px; white-space: nowrap; }
 td { border-bottom: 1px solid var(--line); padding: 6px 8px; vertical-align: top; }
 td.num, th.num { text-align: right; white-space: nowrap; }
+#sessions-table { font-size: 13px; }
+#sessions-table th, #sessions-table td { padding: 6px 4px; }
+#sessions-table td:first-child, #sessions-table th:first-child { padding-left: 2px; padding-right: 2px; }
+#sessions-table .tag { padding-left: 5px; padding-right: 5px; }
+#sessions-table th { white-space: normal; }
+#sessions-table td:nth-child(2) { min-width: 120px; overflow-wrap: anywhere; }
+button.icon-only { padding: 6px 8px; }
 .code-files { table-layout: fixed; }
 .code-files td { padding-left: 0; padding-right: 0; }
 .code-files td:last-child { width: 104px; }
@@ -91,7 +100,7 @@ tr.click:hover td { background: var(--well); }
 .gain { color: var(--gain); }
 .loss { color: var(--loss); }
 .muted { color: var(--muted); }
-.hide-live tr.live-row { display: none; }
+.hide-ticked tr.ticked-row { display: none; }
 .small { font-size: 13px; }
 
 .notice { border-left: 5px solid var(--harbor-line); background: var(--well); padding: 10px 14px; margin-bottom: 14px; border-radius: 0 3px 3px 0; }
@@ -109,6 +118,12 @@ tr.click:hover td { background: var(--well); }
 .metric { padding: 10px 14px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .metric span { display: block; font-size: 13px; color: var(--muted); }
 .metric b { font-size: 20px; font-weight: 600; white-space: nowrap; }
+.metrics.one-line { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); grid-template-columns: none; }
+.metrics.one-line .metric { padding: 10px 12px; min-width: 0; }
+.metrics.one-line .metric:last-child { border-right: 0; }
+.metrics.one-line .metric span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.metrics.one-line .metric b { font-size: 18px; }
+@media (max-width: 1100px) { .metrics.one-line { grid-auto-flow: row; grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 .chart { position: relative; width: 100%; }
 .chart svg { display: block; width: 100%; height: auto; }
 .chart .tip { position: absolute; top: 4px; pointer-events: none; background: var(--harbor); color: #fff; font-size: 13px; padding: 3px 7px; border-radius: 3px; white-space: nowrap; display: none; }
@@ -253,3 +268,18 @@ tr.detail-row summary { cursor: pointer; font-size: 14px; }
 .day-bar { display: inline-block; height: 10px; border-radius: 2px; min-width: 2px; }
 .day-bar.pass { background: var(--gain); } .day-bar.fail { background: var(--loss); }
 button.sq-leg { min-height: 28px; padding: 2px 10px; font-size: 13px; white-space: nowrap; }
+
+/* a leg that has exited while the rest of its position is still open */
+tr.leg-closed td { color: var(--muted); background: var(--well); }
+tr.leg-closed td .tag { color: var(--text, inherit); }
+
+/* open / closed position tables scroll inside their panel once they grow; the header row stays in view */
+.pos-scroll { max-height: 460px; overflow: auto; border: 1px solid var(--line); border-radius: 4px; }
+.pos-scroll thead th { position: sticky; top: 0; z-index: 2; background: var(--sheet); box-shadow: inset 0 -1px 0 var(--line); }
+
+/* stop / target boxes on open legs: amber while typed but not applied, green when applied, red when refused */
+.lvl-cell { white-space: nowrap; }
+input.lvl { width: 104px; padding: 3px 6px; font-size: 13px; margin-right: 4px; }
+input.lvl.lvl-dirty { border-color: #d9a400; box-shadow: 0 0 0 1px #d9a400; }
+input.lvl.lvl-saved { border-color: #2e9e6a; box-shadow: 0 0 0 1px #2e9e6a; }
+input.lvl.lvl-bad { border-color: var(--loss); box-shadow: 0 0 0 1px var(--loss); }

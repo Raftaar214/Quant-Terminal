@@ -234,6 +234,7 @@ table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums;
 th, td { padding:5px 8px; border-bottom:1px solid var(--border); text-align:left; white-space:nowrap; }
 .num { text-align:right; } .kv th { color:var(--ink-2); font-weight:500; width:45%; white-space:normal; }
 .kv td { white-space:normal; word-break:break-word; }
+.scroll-box { max-height:360px; overflow:auto; border:1px solid var(--border); border-radius:6px; margin-bottom:10px; }
 caption { text-align:left; font-weight:600; padding:0 0 8px; }
 .table-wrap { max-height:560px; overflow:auto; border:1px solid var(--border); border-radius:6px; }
 .table-wrap caption { position:sticky; left:0; padding:10px 8px; }
@@ -315,7 +316,7 @@ def build_html(r: ReportData) -> str:
     yearly_rows = [[y, p, roi, d, w] for y, p, roi, d, w in zip(r.yearly["year"], r.yearly["pnl"], r.yearly["roi_pct"], r.yearly["days"], r.yearly["win_rate"])]
     yearly = _data_table("Yearly summary", [("Year", ""), ("P&L", "inr"), ("ROI", "pct"), ("Days", "int"), ("Day win rate", "pct")], yearly_rows)
     params = _kv(list(flatten(r.strategy)))
-    strategy_block = (f"<section class='card'><h2>Strategy parameters</h2>{params}<details><summary>JSON</summary><pre>{e(strategy_json(r.strategy))}</pre>"
+    strategy_block = (f"<section class='card'><h2>Strategy parameters</h2><div class='scroll-box' tabindex='0' aria-label='Strategy parameters'>{params}</div><details><summary>JSON</summary><pre>{e(strategy_json(r.strategy))}</pre>"
                       f"</details></section>") if r.strategy else ""
     day_rows = [[d.date, d.expiry if isinstance(d.expiry, str) else "", "" if d.dte is None or (isinstance(d.dte, float) and math.isnan(d.dte)) else int(d.dte),
                  d.entries, d.pnl, d.capital if d.capital > 0 else None, d.roi_pct, d.intraday_max_dd, d.worst_pct, d.cumulative,

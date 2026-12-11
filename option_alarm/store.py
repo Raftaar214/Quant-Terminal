@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from alarm_core import Day, Hit, hhmm
+from alarm_core import Day, Hit, hhmm, ratio_text
 
 
 # ------------------------------------------------------------------------------------------------ folder
@@ -166,16 +166,16 @@ class Logs:
         return any(r["event"] == "DAY END" for r in self.events(day, mode))
 
     def write_hit(self, day: str, mode: str, expiry: str, hit: Hit, morning: float) -> None:
-        self._append(dict(date=day, mode=mode, expiry=expiry, event="ALARM", time=hhmm(hit.minute), ratio=f"{hit.ratio:.2f}",
+        self._append(dict(date=day, mode=mode, expiry=expiry, event="ALARM", time=hhmm(hit.minute), ratio=ratio_text(hit.ratio),
                           value_now=f"{hit.value_now:.1f}", minutes_left=hit.left, morning_value=f"{morning:.1f}"))
 
     def write_end(self, day: str, mode: str, expiry: str, data: Day) -> None:
         hit, top, morning = data.first_hit(), data.highest(), data.morning()
         self._append(dict(date=day, mode=mode, expiry=expiry, event="DAY END",
-                          time=hhmm(hit.minute) if hit else "no alarm", ratio=f"{hit.ratio:.2f}" if hit else "",
+                          time=hhmm(hit.minute) if hit else "no alarm", ratio=ratio_text(hit.ratio) if hit else "",
                           value_now=f"{hit.value_now:.1f}" if hit else "", minutes_left=hit.left if hit else "",
                           morning_value=f"{morning:.1f}" if morning is not None else "",
-                          highest_ratio=f"{top[1]:.2f}" if top else "", highest_time=hhmm(top[0]) if top else ""))
+                          highest_ratio=ratio_text(top[1]) if top else "", highest_time=hhmm(top[0]) if top else ""))
 
     def write_minutes(self, day: str, mode: str, data: Day) -> None:
         name = f"minutes_{day.replace('-', '')}{'' if mode == 'live' else '_' + mode}.csv"
@@ -188,7 +188,7 @@ class Logs:
                 now, ratio = data.value_now(minute), data.ratio(minute)
                 writer.writerow([hhmm(minute), f"{r.strike:g}", f"{r.ce:.2f}", f"{r.pe:.2f}", f"{r.tv:.2f}",
                                  f"{now:.2f}" if now is not None and minute >= 560 else "", data.minutes_left(minute),
-                                 f"{ratio:.3f}" if ratio is not None else ""])
+                                 ratio_text(ratio, 3) if ratio is not None else ""])
         os.replace(tmp, self.folder / name)
 
 

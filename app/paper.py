@@ -30,7 +30,7 @@ from .costs import order_cost, slipped, validate_rates
 from .deciders import Bar, DayInfo, Enter, ExitAll, build_decider
 from .engine import FRESH_MINUTES, day_capital, estimate_margin, parity_forward, position_margin
 from .selectors import ChainView, select_strikes
-from .strategy_spec import SpecError, StrategySpec, StrikeRule, from_minutes, parse_strategy, to_minutes, with_symbols
+from .strategy_spec import SpecError, StrategySpec, StrikeRule, describe, from_minutes, parse_strategy, to_minutes, with_symbols
 
 IST = timezone(timedelta(hours=5, minutes=30))
 MAX_EVENTS = 300
@@ -192,6 +192,16 @@ class PaperSession:
             return days_left <= spec.calendar_days_before_expiry and not taken
         return not spec.entry_dte or business_days_between(day, expiry) in spec.entry_dte
 
+    def log_no_entry_day(self, moment: datetime, symbol: str, expiry: str, day: str) -> None:
+        """Say once a day why an instrument takes no entries, so an idle test does not look stuck."""
+        spec = self.spec
+        if spec.calendar_days_before_expiry is not None or not spec.entry_dte or any(
+                e["kind"] == "idle" and e["ts"][:10] == day and e["text"].startswith(f"{symbol}:") for e in self.state["events"]):
+            return
+        away = business_days_between(day, expiry)
+        allowed = ", ".join(str(d) for d in sorted(spec.entry_dte))
+        self.log(moment, "idle", f"{symbol}: no entries today. Expiry {expiry} is {away} trading days away; the strategy enters {allowed} trading days before expiry.")
+
     def prepare_day(self, moment: datetime, broker: Broker) -> List[str]:
         """Load today's contracts and return the feed keys to subscribe to."""
         state, day = self.state, moment.date().isoformat()
@@ -209,6 +219,8 @@ class PaperSession:
             wanted.add((symbol, expiry))
             if self._entry_allowed(day, expiry):
                 self.allowed[symbol] = expiry
+            elif not self.spec.dynamic:
+                self.log_no_entry_day(moment, symbol, expiry, day)
         keys: List[str] = []
         for symbol, expiry in sorted(wanted):
             market = LiveMarket(broker.instruments(symbol, expiry))
@@ -227,6 +239,48 @@ class PaperSession:
         state["closed_through"] = max(state.get("closed_through") or "", (_minute(moment) - timedelta(minutes=1)).isoformat())
         self.dirty = True
         return sorted(set(keys))
+
+    def catch_up(self, broker: Broker, clock: Callable[[], datetime], pause: float = 0.13) -> List[str]:
+        """Start today from the market open: replay today's one-minute candles of every contract through the same
+        paper rules, so entries, stops and exits missed before the test started are filled. Inside a minute the price
+        goes open, then the nearer of high and low, then the other, then close. Returns the keys to stream live."""
+        day = clock().date()
+        opens = [to_minutes(instruments()[s]["session_open"]) for s in self.symbols]
+        first = min(opens) if opens else 9 * 60 + 15
+        start = datetime.combine(day, datetime.min.time()).replace(hour=first // 60, minute=first % 60, tzinfo=clock().tzinfo)
+        keys = self.prepare_day(start, broker)
+        candles: Dict[str, List[dict]] = {}
+        missing = 0
+        for key in keys:
+            try:
+                candles[key] = broker.intraday_candles(key, day.isoformat())
+            except AuthError:
+                raise
+            except BrokerError:
+                missing += 1
+            if pause:
+                time.sleep(pause)
+        now = clock()
+        current = _minute(now)
+        ticks = []
+        for key, rows in candles.items():
+            for bar in rows:
+                at_ = datetime.combine(day, datetime.strptime(bar["t"], "%H:%M").time()).replace(tzinfo=now.tzinfo)
+                if at_ >= current:
+                    continue                         # the minute still forming is finished by live ticks
+                middle = (bar["l"], bar["h"]) if bar["c"] >= bar["o"] else (bar["h"], bar["l"])
+                for second, price in zip((1, 20, 40, 59), (bar["o"], *middle, bar["c"])):
+                    ticks.append((at_ + timedelta(seconds=second), key, float(price)))
+        ticks.sort(key=lambda t: t[0])
+        for moment, key, price in ticks:
+            self.on_tick(moment, key, price)
+        self.advance(current)
+        entries = sum(1 for p in self.state["open"] + self.state["closed"] if p.get("date") == day.isoformat())
+        last = _hhmm(current - timedelta(minutes=1))
+        note = f" {missing} contracts had no candles." if missing else ""
+        self.log(now, "catch_up", f"Caught up {_hhmm(start)} to {last} from today's one-minute candles: {entries} entries filled. "
+                                  f"Inside each minute the price runs open, high/low, close, so fills in that period are close to, not exactly, the live ones.{note}")
+        return keys
 
     def _share(self, active: int) -> float:
         return 1.0 / active if self.spec.multi_symbol == "portfolio" and active > 0 else 1.0
@@ -856,7 +910,8 @@ class ForwardManager:
         with self._lock:
             return self._broker(name)
 
-    def create(self, name: str, broker: str, strategy: dict, symbols: List[str], rates: dict, strategy_id: Optional[str] = None, kind: str = "strategy") -> int:
+    def create(self, name: str, broker: str, strategy: dict, symbols: List[str], rates: dict, strategy_id: Optional[str] = None, kind: str = "strategy",
+               catch_up: bool = False) -> int:
         params = {"strategy": strategy, "symbols": symbols, "cost_rates": rates, "strategy_id": strategy_id, "kind": kind}
         session = self._attach(build_session(params), broker)
         client = self._broker(broker)
@@ -877,11 +932,18 @@ class ForwardManager:
                 except (BrokerError, AuthError) as exc:
                     session.log(moment, "waiting", f"Bid and ask unavailable ({exc}); legs fill at their first live price")
             session.fill_from_quotes(moment, book)
+        streamed = None
+        if catch_up and kind == "strategy" and self._market_open(moment):
+            streamed = session.catch_up(client, self.clock)
         with self._lock, _db() as con:
             session_id = con.execute("INSERT INTO forward_sessions (name, broker, status, created_at, updated_at, params_json, state_json) VALUES (?, ?, 'waiting', ?, ?, ?, ?)",
                                      (name, broker, stamp, stamp, json.dumps(params), json.dumps(session.state))).lastrowid
             self._sessions[session_id] = (session, broker)
             self._status[session_id] = ("waiting", "")
+        if streamed is not None:
+            self.claim(broker, f"session:{session_id}", streamed)
+            self._status[session_id] = ("running", "")
+            session.log(self.clock(), "feed", f"Subscribed to {len(streamed)} live instruments")
         return session_id
 
     def stop_session(self, session_id: int) -> bool:
@@ -953,6 +1015,26 @@ class ForwardManager:
             self._persist(session_id, session)
             self._bump()
             return {"leg": leg_id, "exit": fill, "at": ("bid" if leg["action"] == "BUY" else "ask") if price else "ltp"}
+
+    def set_leg_levels(self, session_id: int, leg_id: str, stop: Optional[float], target: Optional[float]) -> Dict[str, Any]:
+        """Set or clear the typed stop and target of one open leg of a running manual leg trade. Raises KeyError when the
+        test is not running, LookupError when the leg is not open and ValueError when a level is refused or the test is a
+        strategy or algo test, whose exits come from their own rules."""
+        with self._lock:
+            item = self._sessions.get(session_id)
+            if item is None:
+                raise KeyError(session_id)
+            session = item[0]
+            if getattr(session, "kind", None) != "legs":
+                raise ValueError("A stop and target by hand are for manual leg trades only; strategy and algo tests exit by their own rules")
+            position_id, _, number = leg_id.partition("-")
+            position = next((p for p in session.state["open"] if str(p["id"]) == position_id), None)
+            if position is None or not number.isdigit():
+                raise LookupError(leg_id)
+            leg = session.set_leg_levels(self.clock(), position, int(number), stop, target)
+            self._persist(session_id, session)
+            self._bump()
+            return {"leg": leg_id, "stop": leg.get("user_stop"), "target": leg.get("user_target")}
 
     def update_algo_params(self, session_id: int, changes: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Change exit and risk settings of a running algo test and save them, so a restart keeps them."""
@@ -1033,7 +1115,7 @@ class ForwardManager:
                         legs[f"{position['id']}-{number}"] = [round(leg["last"], 2), round(pnl, 2)]
             session = item[0]
             params = {"kind": getattr(session, "kind", "strategy"), "strategy": session.strategy, "symbols": session.symbols}
-            out = {"net_pnl": net_pnl(state), "legs": legs, "shape": state_shape(state), "status": self._status.get(session_id, ("waiting", ""))[0],
+            out = {"net_pnl": net_pnl(state), **pnl_parts(state), "legs": legs, "shape": state_shape(state), "status": self._status.get(session_id, ("waiting", ""))[0],
                    **session_margin(params, state)}
             if hasattr(session, "live_chain"):
                 # an algo page redraws its option chain and status with every tick; a new signal, scan or phase redraws the page
@@ -1077,11 +1159,43 @@ def margin_status(strategy: dict, symbols: List[str], state: Dict[str, Any]) -> 
     return {"margin_allocated": round(allocated, 2) if allocated else None, "margin_used": round(used, 2), "margin_utilisation": utilisation, "margin_basis": basis}
 
 
-def net_pnl(state: Dict[str, Any]) -> float:
+def pnl_parts(state: Dict[str, Any]) -> Dict[str, float]:
+    """Realised: closed trades and legs already exited, net of costs. Unrealised: open legs at their last price, less their entry cost."""
     realized = sum(t["net_pnl"] for t in state["closed"])
+    realized += sum(l["pnl"] - l["exit_cost"] - l["entry_cost"] for p in state["open"] for l in p["legs"] if "exit" in l)
     unrealized = sum((1 if l["action"] == "BUY" else -1) * (l["last"] - l["entry"]) * l["qty"] - l.get("entry_cost", 0.0) for p in state["open"] for l in p["legs"] if "exit" not in l)
-    realized_legs = sum(l["pnl"] - l["exit_cost"] - l["entry_cost"] for p in state["open"] for l in p["legs"] if "exit" in l)
-    return round(realized + realized_legs + unrealized, 2)
+    return {"realised_pnl": round(realized, 2), "unrealised_pnl": round(unrealized, 2)}
+
+
+def net_pnl(state: Dict[str, Any]) -> float:
+    parts = pnl_parts(state)
+    return round(parts["realised_pnl"] + parts["unrealised_pnl"], 2)
+
+
+def delta_window(rule: StrikeRule) -> Optional[Tuple[float, float]]:
+    """The deltas a delta-rule leg may be entered at: target +/- tolerance, as in the backtester."""
+    if rule.rule != "delta" or rule.delta is None:
+        return None
+    tolerance = float("inf") if rule.tolerance is None else rule.tolerance
+    return max(rule.delta - tolerance, 0.0), rule.delta + tolerance
+
+
+def delta_checks(spec: StrategySpec, state: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Each delta-rule leg's entry delta against its rule, keyed "<position id>-<leg number>". Read only: positions are never changed."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for position in list(state["open"]) + list(state["closed"]):
+        number = int(position.get("structure", 0))
+        if number >= len(spec.groups):
+            continue
+        rules = spec.groups[number].legs
+        for i, leg in enumerate(position["legs"]):
+            window = delta_window(rules[i].strike) if i < len(rules) else None
+            if window is None or leg.get("entry_delta") is None or not np.isfinite(leg["entry_delta"]):
+                continue
+            delta = round(abs(leg["entry_delta"]) * 100.0, 1)
+            high = "up" if not np.isfinite(window[1]) else f"{window[1]:g}"
+            out[f"{position['id']}-{i}"] = {"delta": delta, "rule": f"{window[0]:g} to {high}", "ok": bool(window[0] - 1e-6 <= abs(leg["entry_delta"]) * 100.0 <= window[1] + 1e-6)}
+    return out
 
 
 def state_shape(state: Dict[str, Any]) -> str:
@@ -1100,13 +1214,20 @@ def _public(row: sqlite3.Row, full: bool, live: Optional[Tuple[str, str]] = None
     out = {"id": row["id"], "name": row["name"], "strategy": name, "strategy_file": source.split(":", 1)[-1] if source else None, "manual": "manual" in tags,
            "broker": row["broker"], "status": status, "message": message,
            "created_at": row["created_at"], "updated_at": row["updated_at"], "symbols": params["symbols"], "open_positions": len(state["open"]),
-           "closed_trades": len(state["closed"]), "net_pnl": net_pnl(state), "shape": state_shape(state), "mode": "paper",
+           "closed_trades": len(state["closed"]), "net_pnl": net_pnl(state), **pnl_parts(state), "shape": state_shape(state), "mode": "paper",
            "kind": params.get("kind", "strategy"), **session_margin(params, state)}
     if params.get("kind") == "algo":
         out["algo_name"] = algos.ALGOS[params["strategy"]["algo"]]["label"]
         out["shape"] += "|" + algos.live_shape(state)
     if full and params.get("kind") == "algo":
         out["algo"] = algos.view(params["strategy"], state)
+    if full and params.get("kind", "strategy") == "strategy":
+        try:
+            spec = with_symbols(parse_strategy(params["strategy"]), params["symbols"])
+            out["rules"] = [list(r) for r in describe(spec)]
+            out["delta_checks"] = {} if spec.dynamic else delta_checks(spec, state)
+        except (SpecError, KeyError, TypeError, ValueError):
+            out["rules"], out["delta_checks"] = [], {}
     if full:
         # newest first by the time each event happened: replayed earlier candles log their own minute after the start line
         events = sorted(state["events"], key=lambda e: e["ts"])[-100:][::-1]
@@ -1126,6 +1247,36 @@ def get_session(session_id: int, manager: Optional[ForwardManager] = None) -> Op
     if row is None:
         return None
     return _public(row, True, manager.live_status(session_id) if manager else None, manager.memory_state(session_id) if manager else None)
+
+
+def margin_peaks(params: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, float]:
+    """Highest margin blocked at any moment of each day, worked out again from when every leg was entered and exited.
+    Days on which the margin cannot be worked out (a strategy with only a fixed capital) are left out."""
+    positions = list(state["open"]) + list(state["closed"])
+    start = lambda leg, position: str(leg.get("entry_ts") or position.get("fill_ts") or "")[:19]
+    moments = sorted({t for p in positions for l in p["legs"] for t in (start(l, p), str(l.get("exit_ts") or "")[:19]) if t})
+    peaks: Dict[str, float] = {}
+    for moment in moments:
+        held = []
+        for position in positions:
+            legs = []
+            for leg in position["legs"]:
+                begun = start(leg, position)
+                if not begun or begun > moment:
+                    continue
+                copy = dict(leg)
+                if not (leg.get("exit_ts") and str(leg["exit_ts"])[:19] <= moment):
+                    copy.pop("exit", None)          # still open at this moment
+                legs.append(copy)
+            if any("exit" not in l for l in legs):
+                held.append({**position, "legs": legs})
+        try:
+            used = session_margin(params, {**state, "open": held, "day": moment[:10]}).get("margin_used")
+        except (KeyError, TypeError, ValueError, SpecError):
+            used = None
+        if used is not None:
+            peaks[moment[:10]] = max(peaks.get(moment[:10], 0.0), float(used))
+    return peaks
 
 
 def _report_frames(state: Dict[str, Any]):
@@ -1185,8 +1336,10 @@ def session_report(session_id: int, fmt: str = "xlsx", manager: Optional["Forwar
         # the test's current day: realised so far plus the open legs at their last price
         daily_pnl[state["day"]] = round(state.get("realized_today", 0.0) + sum(
             (1 if l["action"] == "BUY" else -1) * (l["last"] - l["entry"]) * l["qty"] for p in state["open"] for l in p["legs"] if "exit" not in l), 2)
-    daily = pd.DataFrame([{"date": day, "pnl": pnl, "capital": float(capital or 0.0), "limit_hit": False} for day, pnl in sorted(daily_pnl.items())],
-                         columns=["date", "pnl", "capital", "limit_hit"])
+    peaks = margin_peaks(params, state)
+    daily = pd.DataFrame([{"date": day, "pnl": pnl, "capital": float(capital or 0.0), "limit_hit": False,
+                           "margin_peak": peaks.get(day, 0.0) if peaks else None} for day, pnl in sorted(daily_pnl.items())],
+                         columns=["date", "pnl", "capital", "limit_hit", "margin_peak"])
     status = (manager.live_status(session_id) if manager else None) or (row["status"], row["message"])
     shown = lambda value, suffix="": "Not set in the strategy" if value is None else f"{value:,.2f}{suffix}"
     kind_label = {"algo": "Algo paper test", "legs": "Manual paper trade"}.get(params.get("kind"), "Strategy paper test")

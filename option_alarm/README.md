@@ -85,11 +85,13 @@ If the exe's folder cannot be written to (for example Program Files), these file
 ## Buttons
 - **Token**: save or check the token.
 - **Window size**: drag any edge or corner. The text grows or shrinks to fit (a small window hides the detail rows and keeps the ratio and banner big), and the next start opens at the same size and place.
+- **Test sound**: plays the alarm beeps for 3 seconds, so you can check the PC's sound is on. It does nothing while
+  a real alarm is beeping.
 - **Replay a day**: plays 22 Sep or 1 Dec 2026, or any day from a NIFTY_GIFT_SYNTH csv, fast, with the real alarm
   and sound. Good for showing Rajeev what happens. **Back to live** returns. A real alarm always takes over a replay.
 - **Test mode** (shown on days that are not expiry): runs with the next weekly contract to prove prices arrive on
-  that PC. Its numbers are not meaningful because the day is not expiry, so its banner says TEST MODE and there is no
-  sound.
+  that PC. Its numbers are not meaningful because the day is not expiry, so its banner says TEST MODE, but at 1.5
+  it still beeps until **STOP SOUND**, so the sound can be checked too.
 - **On top**: keeps the window above other windows.
 - **Logs folder**: opens the logs.
 

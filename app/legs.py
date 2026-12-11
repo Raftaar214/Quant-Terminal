@@ -14,6 +14,7 @@ import math
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
+from . import leg_levels
 from .config import instruments, last_bar
 from .costs import order_cost, validate_rates
 from .engine import estimate_margin
@@ -211,6 +212,8 @@ class LegSession:
                     hit = True
         if not hit:
             return
+        if any(l["key"] == key and segment_open(l["segment"], moment) for l in self.plan["legs"]):
+            self._typed_exits(moment, key, price)
         self.state["ticks"] += 1
         self.state["last_tick"] = stamp
         self.dirty = True
@@ -233,6 +236,28 @@ class LegSession:
                 self._exit_all(moment, position, "target")
 
     # exits
+    def _typed_exits(self, moment: datetime, key: str, price: float) -> None:
+        """A stop or target price typed by hand on one leg closes that leg at the tick that reaches it; the other legs stay."""
+        closed = False
+        for position in self.state["open"]:
+            for leg in position["legs"]:
+                if leg["key"] != key or "exit" in leg:
+                    continue
+                reason = leg_levels.level_hit(leg, price)
+                if reason:
+                    self._close_leg(moment, leg, price, reason)
+                    word = "stop" if reason == "manual_stop" else "target"
+                    net = leg["pnl"] - leg["entry_cost"] - leg["exit_cost"]
+                    self.log(moment, "exit", f"Your {word} hit: {'SELL' if leg['action'] == 'BUY' else 'BUY'} {leg_levels.leg_name(leg)} @ {price:.2f} "
+                                             f"(entry {leg['entry']:.2f}), leg net {net:,.2f}")
+                    closed = True
+        if closed:
+            self._archive(moment)
+
+    def set_leg_levels(self, moment: datetime, position: dict, number: int, stop: Optional[float], target: Optional[float]) -> dict:
+        """A stop and target price typed by hand for one open leg; see leg_levels."""
+        return leg_levels.set_levels(self, moment, position, number, stop, target)
+
     def _close_leg(self, moment: datetime, leg: dict, price: float, reason: str, settled: bool = False) -> None:
         is_buy = leg["action"] == "BUY"
         cost = 0.0 if settled else float(order_cost(price, leg["qty"], not is_buy, COST_SEGMENT[leg["type"]], self.rates))

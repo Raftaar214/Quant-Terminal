@@ -77,6 +77,8 @@ def select_strikes(view: ChainView, opt_type: str, rule: StrikeRule) -> np.ndarr
         move = view.atm_iv / np.sqrt(252.0) * rule.z * view.forward
         picked = _snap(view, view.atm + side * mround(move), is_call)
     elif name == "delta":
+        # Same as the backtester (D:\Engine bt/selectors.py): nearest delta, skipped when it is more than
+        # `tolerance` away on either side. `match` applies to premium rules only.
         distance = np.abs(np.abs(view.deltas) * 100.0 - rule.delta)
         distance = np.where(np.isfinite(view.prices), distance, np.nan)
         picked = _nearest(distance, is_call)

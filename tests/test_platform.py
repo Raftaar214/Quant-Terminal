@@ -260,3 +260,71 @@ def test_project_strategies_load_and_butterfly_json_matches_python():
     assert strategy_library.get_strategy("json:short_iron_butterfly.strategy.json") == strategy_library.get_strategy("py:short_iron_butterfly.py")
     with pytest.raises(Exception):
         strategy_library.get_strategy("json:..\\..\\secret.json")
+
+
+def test_page_and_its_scripts_are_checked_for_changes_on_every_load(workspace):
+    """After an update the browser must not keep running an old app.js from its cache."""
+    from fastapi.testclient import TestClient
+
+    import app.main as main
+    with TestClient(main.app, base_url="http://localhost", client=("127.0.0.1", 50000)) as http:
+        for path in ("/", "/static/app.js", "/static/app.css"):
+            assert http.get(path).headers.get("cache-control") == "no-cache", path
+        assert "no-cache" not in (http.get("/api/forward").headers.get("cache-control") or "")
+
+
+def test_uploaded_strategy_file_is_kept_under_its_own_name(client):
+    exported = {"format": "bt-strategy-config", "version": 1, "exported_at": "2026-11-16 09:23:35", "strategy": base_strategy(name="0dte v2")}
+    up = client.post("/api/strategies/upload", json={"filename": "0dte-v2_v50.strategy.json", "strategy": exported})
+    assert up.status_code == 200, up.text
+    body = up.json()
+    assert body["id"] == "json:0dte-v2_v50.strategy.json" and body["name"] == "0dte v2" and body["symbols"] == ["NIFTY"]
+    assert client.get(f"/api/strategies/{body['id']}").json()["name"] == "0dte v2"          # not renamed to a new version
+    again = client.post("/api/strategies/upload", json={"filename": "0dte-v2_v50.strategy.json", "strategy": exported}).json()
+    assert again["id"] == body["id"]                                                         # same file twice: no copy
+    changed = {**exported, "strategy": base_strategy(name="0dte v2", lots_per_entry=2)}
+    other = client.post("/api/strategies/upload", json={"filename": "0dte-v2_v50.strategy.json", "strategy": changed}).json()
+    assert other["id"] == "json:0dte-v2_v50-2.strategy.json"                                 # different settings never overwrite
+
+
+def test_upload_refuses_a_broken_strategy_or_a_bad_file_name(client):
+    bad = client.post("/api/strategies/upload", json={"filename": "x.strategy.json", "strategy": base_strategy(stop={"mode": "magic"})})
+    assert bad.status_code == 422 and "stop mode" in bad.json()["detail"]
+    sneaky = client.post("/api/strategies/upload", json={"filename": r"..\..\evil.json", "strategy": base_strategy()})
+    assert sneaky.status_code == 200 and sneaky.json()["id"] == "json:evil.json"
+    assert client.post("/api/strategies/upload", json={"filename": "notes.txt", "strategy": base_strategy()}).status_code == 422
+
+
+def test_strategy_rules_read_like_the_file():
+    from app.strategy_spec import describe, parse_strategy
+    doc = base_strategy(name="0dte v2", schedule=[{"start": "09:20", "end": "11:00", "every_min": 10}],
+                        stop={"mode": "per_leg", "multiplier": 2.0}, daily_limit={"max_loss_pct": 1.0},
+                        legs={"list": [{"action": "SELL", "lots": 1, "type": "CE", "strike": {"rule": "delta", "delta": 20.0}},
+                                       {"action": "SELL", "lots": 1, "type": "PE", "strike": {"rule": "delta", "delta": 20.0}}]})
+    rows = dict(describe(parse_strategy(doc)))
+    assert rows["Entry 1"] == "09:20 to 11:00 every 10 min (11 entries): SELL CE 20 delta (taken only from 15 to 25, else skipped), SELL PE 20 delta (taken only from 15 to 25, else skipped)"
+    assert rows["Days"] == "Current week expiry, only on expiry day"
+    assert rows["Stop"] == "Each sold leg at 2x its entry price"
+    assert rows["Exit"] == "Held to expiry, settled at intrinsic value"
+    assert rows["Daily loss limit"] == "1% of capital"
+
+
+def test_premium_rules_read_like_the_file():
+    from app.strategy_spec import describe, parse_strategy
+    doc = base_strategy(legs={"list": [
+        {"action": "SELL", "lots": 1, "type": "CE", "strike": {"rule": "pct_straddle", "pct": 20.0}},
+        {"action": "SELL", "lots": 1, "type": "PE", "strike": {"rule": "premium", "premium": 35.0, "match": "closest"}}]})
+    assert dict(describe(parse_strategy(doc)))["Entry 1"].endswith(
+        "SELL CE premium at least 20% of the ATM straddle, SELL PE premium nearest 35")
+
+
+def test_no_entries_for_an_expiry_whose_data_stops_before_expiry_day():
+    """A gap before expiry would make the last day with data look like expiry day (DTE 0)."""
+    from app.engine import plan_symbol
+    from app.strategy_spec import parse_strategy
+    spec = parse_strategy(base_strategy(entry_days={"dte": [0]}))
+    manifest = {"trading_days": ["2026-01-20", "2026-01-21", "2026-01-28", "2026-02-03"],
+                "expiries": [{"expiry": "2026-01-20", "last_ts": "2026-01-20T15:29:00", "days": ["2026-01-20"]},
+                             {"expiry": "2026-01-27", "last_ts": "2026-01-21T15:29:00", "days": ["2026-01-21"]},
+                             {"expiry": "2026-02-03", "last_ts": "2026-02-03T15:29:00", "days": ["2026-01-28", "2026-02-03"]}]}
+    assert plan_symbol(spec, "NIFTY", manifest, "2026-01-01", "2026-02-28") == {"2026-01-20": ["2026-01-20"], "2026-02-03": ["2026-02-03"]}

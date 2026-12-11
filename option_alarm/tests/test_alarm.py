@@ -428,3 +428,46 @@ def test_alarm_sound_keeps_beeping_until_stopped(monkeypatch):
     option_alarm.Sound._play(stop, beep=beep)
     assert len(beeps) >= 40
     assert stop.is_set()
+
+
+# ------------------------------------------------------------------------------------------------ how a ratio is written
+def test_a_ratio_under_1_5_is_never_written_as_1_50():
+    from alarm_core import ratio_text
+    assert ratio_text(1.4951) == "1.49" and ratio_text(1.49999) == "1.49" and ratio_text(1.4949) == "1.49"
+    assert ratio_text(1.5) == "1.50" and ratio_text(1.5001) == "1.50"
+    assert ratio_text(1.685) == "1.69" and ratio_text(2.08) == "2.08" and ratio_text(0.989) == "0.99"
+
+
+def test_the_minute_log_never_writes_a_ratio_under_1_5_as_1_500():
+    from alarm_core import ratio_text
+    assert ratio_text(1.49961, 3) == "1.499" and ratio_text(1.5, 3) == "1.500" and ratio_text(0.9921, 3) == "0.992"
+
+
+def test_test_mode_hit_rings_the_sound_like_a_real_alarm():
+    from option_alarm import rings_now
+    from engine import Snapshot
+    assert rings_now(Snapshot(mode="test", alarm_seq=1), seen=0)
+    assert rings_now(Snapshot(mode="live", alarm_seq=1), seen=0)
+    assert not rings_now(Snapshot(mode="test", alarm_seq=1), seen=1)   # already rang for this hit
+
+
+def test_test_sound_button_beeps_a_few_seconds_then_stops_by_itself():
+    import time as real_time
+    from option_alarm import Sound
+    beeps = []
+    sound = Sound(beep=lambda freq, ms: (beeps.append(freq), real_time.sleep(0.01)))
+    sound.test(seconds=0.3)
+    assert sound.playing()
+    real_time.sleep(0.8)
+    assert not sound.playing() and beeps
+
+
+def test_test_sound_never_cuts_short_a_real_alarm():
+    import time as real_time
+    from option_alarm import Sound
+    sound = Sound(beep=lambda freq, ms: real_time.sleep(0.01))
+    sound.start()                      # a real 1.5 alarm is beeping
+    sound.test(seconds=0.2)
+    real_time.sleep(0.5)
+    assert sound.playing()             # still beeping until STOP SOUND
+    sound.stop_now()

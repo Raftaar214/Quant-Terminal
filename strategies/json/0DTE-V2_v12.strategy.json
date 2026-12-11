@@ -1,0 +1,121 @@
+{
+  "format": "bt-strategy-config",
+  "version": 1,
+  "exported_at": "2026-12-09 09:18:22",
+  "strategy": {
+    "capital": 4500,
+    "costs": {
+      "brokerage_per_order": 0,
+      "charges": "nse_default",
+      "fill": "bar_open",
+      "quote_delay_sec": 1,
+      "slippage_min_points": 0.05,
+      "slippage_pct": 1
+    },
+    "daily_limit": {
+      "max_loss_pct": 1
+    },
+    "data_source": "nifty_meru",
+    "delta_exit": {
+      "level": 20,
+      "mode": "level",
+      "multiple": null
+    },
+    "entry_days": {
+      "dte": [
+        0
+      ]
+    },
+    "entry_filter": {
+      "atm_iv_max": null,
+      "atm_iv_min": null
+    },
+    "exit": {
+      "at": null,
+      "hold": "to_expiry",
+      "hold_days": null,
+      "intraday_at": null
+    },
+    "expiry": {
+      "which": "current_week"
+    },
+    "extra_symbols": [
+      {
+        "capital": 14500,
+        "data_source": "sensex_meru",
+        "lots_per_entry": 1,
+        "margin_per_lot": null,
+        "margin_per_qty": null,
+        "margin_per_structure": null
+      }
+    ],
+    "fill_buffer_min": 5,
+    "gift_cr": null,
+    "gift_flow": null,
+    "legs": {
+      "buy_strike": {
+        "delta": null,
+        "match": "nearest_ge",
+        "min_premium": 0,
+        "n": 0,
+        "pct": null,
+        "premium": null,
+        "rule": "atm_offset",
+        "tolerance": 5,
+        "y": 1,
+        "z": 1
+      },
+      "ce_strike": null,
+      "list": null,
+      "mid_strike": null,
+      "pe_strike": null,
+      "preset": "strangle",
+      "ratio": null,
+      "side": "both",
+      "strike": {
+        "delta": 10,
+        "match": "nearest_ge",
+        "min_premium": 0,
+        "n": 0,
+        "pct": null,
+        "premium": null,
+        "rule": "delta",
+        "tolerance": 5,
+        "y": 1,
+        "z": 1
+      }
+    },
+    "lots_per_entry": 1,
+    "margin_per_lot": null,
+    "margin_per_qty": null,
+    "margin_per_structure": null,
+    "multi_symbol": "portfolio",
+    "name": "0DTE-V2",
+    "orb": null,
+    "premium_trigger": null,
+    "risk_free_pct": 6,
+    "schedule": [
+      {
+        "end": "14:20",
+        "every_min": 10,
+        "start": "09:20"
+      }
+    ],
+    "stop": {
+      "amount": null,
+      "mode": "none",
+      "move_after_decay_pct": null,
+      "move_to_pct": null,
+      "multiplier": null
+    },
+    "structures": [],
+    "tags": [
+      "V2"
+    ],
+    "target": {
+      "k": null,
+      "mode": "none"
+    },
+    "underlying": "NIFTY"
+  }
+}

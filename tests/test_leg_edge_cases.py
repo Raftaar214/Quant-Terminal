@@ -275,3 +275,81 @@ def test_manual_trade_leg_squared_off_by_hand():
     assert s.state["open"] and not s.state["finished"], "the sold call is still open"
     s.square_off_leg(at(FRI, "11:01"), position, 0, None)
     assert not s.state["open"] and s.state["closed"][-1]["exit_reason"] == "manual_square_off" and s.state["finished"]
+
+
+# ---------- stop and target typed by hand on one leg ----------
+
+def two_legs():
+    s = session([{"key": "CE", "action": "SELL", "lots": 1}, {"key": "PE", "action": "BUY", "lots": 1}])
+    s.fill_from_quotes(at(FRI, "10:00"), {"CE": {"bid": 100.0, "ask": 100.5, "ltp": 100.0}, "PE": {"bid": 80.0, "ask": 80.0, "ltp": 80.0}})
+    return s, s.state["open"][0]
+
+
+def test_typed_stop_closes_only_its_leg_at_the_tick_that_reaches_it():
+    s, position = two_legs()
+    ce, pe = position["legs"]                                    # CE sold at 100, PE bought at 80
+    s.set_leg_levels(at(FRI, "10:05"), position, 0, stop=130.0, target=None)
+    assert ce["user_stop"] == 130.0 and "SELL CE @ 100.00" in s.state["events"][-1]["text"] and "stop 130.00" in s.state["events"][-1]["text"]
+    s.on_tick(at(FRI, "10:06"), "CE", 129.5)
+    assert "exit" not in ce
+    s.on_tick(at(FRI, "10:07"), "CE", 131.0)
+    assert (ce["exit"], ce["reason"]) == (131.0, "manual_stop") and "exit" not in pe and s.state["open"] == [position]
+    assert s.state["events"][-1]["text"].startswith("Your stop hit: BUY CE @ 131.00")
+
+
+def test_typed_target_on_a_bought_leg_and_the_trade_ends_when_all_legs_are_out():
+    s, position = two_legs()
+    ce, pe = position["legs"]
+    s.set_leg_levels(at(FRI, "10:05"), position, 1, stop=60.0, target=95.0)
+    s.set_leg_levels(at(FRI, "10:05"), position, 0, stop=None, target=70.0)
+    s.on_tick(at(FRI, "10:06"), "PE", 96.0)
+    assert (pe["exit"], pe["reason"]) == (96.0, "manual_target")
+    s.on_tick(at(FRI, "10:08"), "CE", 69.0)
+    assert ce["reason"] == "manual_target" and not s.state["open"] and s.state["finished"]
+    assert s.state["closed"][-1]["exit_reason"] == "manual_target"
+
+
+def test_typed_levels_ignore_prices_outside_trading_hours():
+    s, position = two_legs()
+    s.set_leg_levels(at(FRI, "10:05"), position, 0, stop=130.0, target=None)
+    s.on_tick(at(FRI, "16:05"), "CE", 150.0)
+    assert "exit" not in position["legs"][0], "a 16:05 price must not trigger the typed stop"
+
+
+def test_clearing_and_refusing_typed_levels():
+    s, position = two_legs()
+    ce, pe = position["legs"]
+    s.set_leg_levels(at(FRI, "10:05"), position, 0, stop=130.0, target=None)
+    s.set_leg_levels(at(FRI, "10:06"), position, 0, stop=None, target=None)
+    assert "user_stop" not in ce
+    s.on_tick(at(FRI, "10:07"), "CE", 140.0)
+    assert "exit" not in ce
+    with pytest.raises(ValueError, match="above"):
+        s.set_leg_levels(at(FRI, "10:08"), position, 0, stop=120.0, target=None)       # sold leg last 140
+    with pytest.raises(ValueError, match="below"):
+        s.set_leg_levels(at(FRI, "10:08"), position, 1, stop=85.0, target=None)        # bought leg last 80
+    with pytest.raises(ValueError):
+        s.set_leg_levels(at(FRI, "10:08"), position, 1, stop=-1.0, target=None)
+    with pytest.raises(LookupError):
+        s.set_leg_levels(at(FRI, "10:08"), position, 5, stop=70.0, target=None)
+
+
+def test_manager_sets_typed_levels_only_on_manual_leg_trades(workspace):
+    from test_live_paper import FakeBroker
+    from conftest import base_strategy
+    broker = FakeBroker()
+    manager = paper.ForwardManager(broker_factory=lambda name: broker, clock=lambda: at(FRI, "10:00"))
+    manager._brokers["upstox"] = broker
+    manager._quotes[("upstox", "CE")] = {"ltp": 100.0, "bid": 100.0, "ask": 101.0, "at": time.monotonic()}
+    plan = legs.build_plan("", [{"key": "CE", "action": "SELL", "lots": 1}], FOUND, today=FRI)
+    session_id = manager.create("x", "upstox", plan, plan["underlyings"], R, None, kind="legs")
+    assert manager.set_leg_levels(session_id, "1-0", 150.0, 50.0) == {"leg": "1-0", "stop": 150.0, "target": 50.0}
+    leg = paper.get_session(session_id, manager)["open"][0]["legs"][0]
+    assert (leg["user_stop"], leg["user_target"]) == (150.0, 50.0), "saved with the test"
+    with pytest.raises(LookupError):
+        manager.set_leg_levels(session_id, "9-0", 150.0, None)
+    with pytest.raises(KeyError):
+        manager.set_leg_levels(999, "1-0", 150.0, None)
+    strategy_id = manager.create("s", "upstox", base_strategy(), ["NIFTY"], R)
+    with pytest.raises(ValueError, match="manual leg trades only"):
+        manager.set_leg_levels(strategy_id, "1-0", 150.0, None)

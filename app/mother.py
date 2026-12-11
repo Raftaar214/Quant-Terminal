@@ -7,7 +7,7 @@ candle breaks the breakout candle's high (buy) or low (sell). Only finished cand
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -64,26 +64,86 @@ def find_setup(bars: List[dict], at: int, p: Dict[str, Any], earlier: List[float
         d = 1 if side == "CE" else -1
         if p["same_colour"] and (mother["c"] - mother["o"]) * d <= 0:
             continue
-        span = k["h"] - k["l"]
-        checks = []
-        pct = 100.0 * span / k["c"]
-        if p["min_break_pct"]:
-            checks.append({"name": f"Breakout candle ≥ {p['min_break_pct']:g}% of price", "ok": bool(pct >= p["min_break_pct"]), "value": f"{pct:.3f}%"})
-        if p.get("min_close_pct"):
-            beyond = 100.0 * (k["c"] - (high if d > 0 else low)) * d / k["c"]
-            checks.append({"name": f"Closes ≥ {p['min_close_pct']:g}% beyond the mother", "ok": bool(beyond >= p["min_close_pct"]), "value": f"{beyond:.3f}%"})
-        ranges = (list(earlier) + [b["h"] - b["l"] for b in bars[:at]])[-int(p["atr_candles"]):]
-        average = sum(ranges) / len(ranges) if len(ranges) >= int(p["atr_candles"]) else None
-        ratio = span / average if average else None
-        if p["min_break_atr"]:
-            checks.append({"name": f"Breakout candle ≥ {p['min_break_atr']:g}× the average of {int(p['atr_candles'])} candles",
-                           "ok": bool(ratio is not None and ratio >= p["min_break_atr"]), "value": f"{ratio:.2f}×" if ratio is not None else "average not known yet"})
+        pct, ratio, checks = _size_checks(bars, at, high, low, d, p, earlier)
         level, opposite = (k["h"], k["l"]) if d > 0 else (k["l"], k["h"])
         return {"t": k["t"], "m": k["m"], "side": side, "number": number, "mother_t": mother["t"], "mother_high": high, "mother_low": low,
                 "level": level, "opposite": opposite, "stop": (k["h"] + k["l"]) / 2 if p["stop_basis"] == "half" else opposite,
                 "close": k["c"], "span_pct": round(pct, 3), "atr_x": ratio, "checks": checks,
                 "until": k["m"] + size * (1 + int(p["entry_valid"])), "ok": all(c["ok"] for c in checks)}
     return None
+
+
+def _size_checks(bars: List[dict], at: int, high: float, low: float, d: int, p: Dict[str, Any], earlier: List[float]):
+    """(breakout candle size in % of price, size × the average candle, the size filters) of the breakout candle bars[at]
+    against a zone from low to high."""
+    k = bars[at]
+    span = k["h"] - k["l"]
+    checks = []
+    pct = 100.0 * span / k["c"]
+    if p["min_break_pct"]:
+        checks.append({"name": f"Breakout candle ≥ {p['min_break_pct']:g}% of price", "ok": bool(pct >= p["min_break_pct"]), "value": f"{pct:.3f}%"})
+    if p.get("min_close_pct"):
+        beyond = 100.0 * (k["c"] - (high if d > 0 else low)) * d / k["c"]
+        checks.append({"name": f"Closes ≥ {p['min_close_pct']:g}% beyond the mother", "ok": bool(beyond >= p["min_close_pct"]), "value": f"{beyond:.3f}%"})
+    ranges = (list(earlier) + [b["h"] - b["l"] for b in bars[:at]])[-int(p["atr_candles"]):]
+    average = sum(ranges) / len(ranges) if len(ranges) >= int(p["atr_candles"]) else None
+    ratio = span / average if average else None
+    if p["min_break_atr"]:
+        checks.append({"name": f"Breakout candle ≥ {p['min_break_atr']:g}× the average of {int(p['atr_candles'])} candles",
+                       "ok": bool(ratio is not None and ratio >= p["min_break_atr"]), "value": f"{ratio:.2f}×" if ratio is not None else "average not known yet"})
+    return pct, ratio, checks
+
+
+# ------------------------------------------------------------------------------------------------------ RSS inside candle zone
+def _edges(bar: dict, body: bool) -> Tuple[float, float]:
+    """(top, bottom) of a candle: its body, or its high and low."""
+    return (max(bar["o"], bar["c"]), min(bar["o"], bar["c"])) if body else (bar["h"], bar["l"])
+
+
+def zone_before(bars: List[dict], at: int, p: Dict[str, Any]) -> Tuple[Optional[int], int]:
+    """(index of the mother candle, inside candles counted) going into bars[at], as the "Multi Inside Candle Zone" Pine script
+    keeps them: a candle whose top and bottom stay within the mother's (edges count as inside) adds one; any other candle
+    becomes the new mother. Two changes for trading: a mother whose box (`min_inside` inside candles) waited `wait_candles`
+    more candles without a breakout is left, and the next candle starts afresh; a candle missing or seen only in part
+    ends the zone (the next whole candle is a new mother)."""
+    size, body = int(p["candle_min"]), bool(p["body_only"])
+    least, need, wait = max(1, size // 2), int(p["min_inside"]), int(p["wait_candles"])
+    mother, count = None, 0
+    for i in range(at):
+        b = bars[i]
+        whole = b["n"] >= least and (i == 0 or b["m"] == bars[i - 1]["m"] + size)
+        if mother is not None and whole:
+            top, bottom = _edges(bars[mother], body)
+            high, low = _edges(b, body)
+            if high <= top and low >= bottom:
+                count += 1
+                if count >= need + wait:
+                    mother, count = None, 0
+                continue
+        mother, count = (i if whole else None), 0
+    return mother, count
+
+
+def find_zone_setup(bars: List[dict], at: int, p: Dict[str, Any], earlier: List[float]) -> Optional[Dict[str, Any]]:
+    """The RSS setup whose breakout candle is bars[at], or None: at least `min_inside` candles inside the mother, then within
+    `wait_candles` candles of that box a candle whose body closes above the zone (buy a call) or below it (buy a put). The
+    entry is the zone edge it closed beyond, the stop the other edge of the zone."""
+    size = int(p["candle_min"])
+    mother, count = zone_before(bars, at, p)
+    k = bars[at]
+    if mother is None or count < int(p["min_inside"]) or k["n"] < max(1, size // 2) or k["m"] != bars[at - 1]["m"] + size:
+        return None
+    m = bars[mother]
+    high, low = _edges(m, bool(p["body_only"]))
+    side = "CE" if k["c"] > high else "PE" if k["c"] < low else None
+    if side is None or p["sides"] not in ("both", side):
+        return None
+    d = 1 if side == "CE" else -1
+    pct, ratio, checks = _size_checks(bars, at, high, low, d, p, earlier)
+    level, opposite = (high, low) if d > 0 else (low, high)
+    return {"t": k["t"], "m": k["m"], "side": side, "number": count + 1, "mother_t": m["t"], "mother_high": high, "mother_low": low,
+            "level": level, "opposite": opposite, "stop": opposite, "close": k["c"], "span_pct": round(pct, 3), "atr_x": ratio,
+            "checks": checks, "until": k["m"] + size * (1 + int(p["entry_valid"])), "ok": all(c["ok"] for c in checks)}
 
 
 def day_bars(rows: List[Any], minutes: int, start: int, end: int) -> List[dict]:

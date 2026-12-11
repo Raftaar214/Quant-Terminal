@@ -844,3 +844,101 @@ def test_a_reload_left_from_before_a_start_does_not_cut_its_catch_up_short():
     run.session._repair = {"at": at("09:25"), "minute": "09:25", "left": 1}       # still pending when it is started again
     run.session.prepare_day(at("09:40"), CandleBroker(market()))
     assert setups(run, "traded") and run.state["open"][0]["legs"][0]["entry"] == 120.0
+
+
+# ------------------------------------------------------------------------------------------------ premium lock ladder, no target, fresh start
+LADDER = {"lock_ladder": "6.5:0, 10:6.5", "target_off": True}
+
+
+def option_tick(run, hhmm, second, leg, value):
+    run.tick(at(hhmm, second), leg["key"], value, bid=value, ask=round(value + 0.5, 2))
+
+
+def test_lock_ladder_steps_up_and_sells_when_the_premium_falls_back():
+    run, now = ready(BULL, **LADDER)
+    price(run, now, 115.1)
+    position = run.state["open"][0]
+    leg, plan = position["legs"][0], position["exit_plan"]
+    fill = leg["entry"]
+    assert plan["target_ref"] is None and plan["ladder_lock"] is None
+    option_tick(run, now, 10, leg, fill + 6.6)
+    assert plan["ladder_lock"] == pytest.approx(fill), "+6.5 reached: the lock is the entry price"
+    price(run, now, 130.0, 12)
+    assert run.state["open"], "no fixed target: far beyond the old 1:1 target it keeps running"
+    option_tick(run, now, 14, leg, fill + 10.2)
+    assert plan["ladder_lock"] == pytest.approx(fill + 6.5)
+    option_tick(run, now, 16, leg, fill + 7.0)
+    assert run.state["open"]
+    option_tick(run, now, 18, leg, fill + 6.4)
+    trade = run.state["closed"][0]
+    assert trade["exit_reason"] == "ladder_lock" and trade["legs"][0]["exit"] == pytest.approx(fill + 6.4)
+    assert any("+6.5" in t for t in run.events("lock")) and any("+10" in t for t in run.events("lock"))
+
+
+def test_lock_ladder_at_entry_exits_at_cost_and_the_stop_still_works():
+    run, now = ready(BULL, **LADDER)
+    price(run, now, 115.1)
+    leg = run.state["open"][0]["legs"][0]
+    fill = leg["entry"]
+    option_tick(run, now, 10, leg, fill + 6.5)
+    option_tick(run, now, 12, leg, fill - 0.05)
+    assert run.state["closed"][0]["exit_reason"] == "ladder_lock"
+    other, later = ready(BULL, **LADDER)
+    price(other, later, 115.1)
+    price(other, later, 106.0, 20)
+    assert other.state["closed"][0]["exit_reason"] == "stop", "before +6.5 the stop loss of the model stays"
+
+
+def test_lock_ladder_validation():
+    p = rules(lock_ladder="10:6.5; 6.5:0")
+    assert p["lock_ladder"] == [[6.5, 0.0], [10.0, 6.5]]
+    assert rules()["lock_ladder"] == [] and rules()["target_off"] is False
+    for bad in ("6.5", "5:6", "x:1", "6.5:0, 6.5:1", "-1:0"):
+        with pytest.raises(SpecError):
+            rules(lock_ladder=bad)
+    assert algos.validate("rss", {"lock_ladder": "6.5:0"}, "MCX_FO")["lock_ladder"] == [[6.5, 0.0]]
+    assert algos.validate("scalper", {"lock_ladder": "6.5:0", "target_off": True}, "MCX_FO")["target_off"] is True
+
+
+def test_rules_text_shows_the_ladder_instead_of_the_target():
+    text = algos.mother_rules_text(rules(**LADDER))
+    assert "no fixed target" in text and "+6.5 lock entry" in text and "+10 lock +6.5" in text and "target 1:" not in text
+
+
+def test_fresh_start_loads_no_candles_from_before_the_start():
+    broker = CandleBroker({"IDX": as_minutes(BEAR) + [candle("09:35", 25589, 25592, 25588.5, 25590)], "FUT": []})
+    run = Run("mother", start="09:36", broker=broker, no_backfill=True)
+    run.chain(at("09:36", 1), BASE + 90)
+    assert not run.a["candles"] and not setups(run), "nothing from before 09:36"
+    assert any("fresh" in t for t in run.events("backfill"))
+    again = Run("mother", start="09:50", state=run.state, broker=CandleBroker({"IDX": as_minutes(BEAR) + as_minutes(BULL, start="09:35"), "FUT": []}), no_backfill=True)
+    assert again.a["candles"] and min(c["t"] for c in again.a["candles"]) >= "09:36", "after a restart only the test's own minutes come back"
+
+
+def test_stop_for_the_day_after_the_set_number_of_losing_trades():
+    run, now = ready(BULL, max_losses=2, max_trades=10)
+    moment = at(now, 30)
+    loss = {"exit_ts": f"{DAY}T09:20:00", "net_pnl": -150.0}
+    run.state["closed"] += [dict(loss), {"exit_ts": f"{DAY}T09:25:00", "net_pnl": 90.0}, {"exit_ts": "2026-01-02T10:00:00", "net_pnl": -500.0}]
+    assert run.session._can_enter(moment) == (True, ""), "one loss today; the win and yesterday's loss do not count"
+    run.state["closed"].append(dict(loss))
+    ok, why = run.session._can_enter(moment)
+    assert not ok and why == "2 losing trades today" and run.a["machine"] == "HALTED"
+    assert rules()["max_losses"] == 0 and algos.validate("scalper", {"max_losses": 2}, "MCX_FO")["max_losses"] == 2
+
+
+def test_raising_the_losing_trade_limit_lets_a_halted_day_trade_again():
+    run, now = ready(BULL, max_losses=1)
+    run.state["closed"].append({"exit_ts": f"{DAY}T09:20:00", "net_pnl": -150.0})
+    run.session._can_enter(at(now, 30))
+    assert run.a["machine"] == "HALTED"
+    run.session.update_params({"max_losses": 2}, at(now, 40))
+    assert run.a["halted"] == "" and run.session._can_enter(at(now, 41))[0]
+
+
+def test_algo_view_lists_every_setting_with_its_label():
+    run, _ = ready(BULL, lock_ladder="6.5:0, 10:6.5", target_off=True)
+    shown = {label: value for _, label, value in algos.view(run.plan, run.state)["settings"]}
+    assert shown["Candle (minutes)"] == "5" and shown["No fixed target: run until the stop, a ladder lock or square-off"] == "Yes"
+    assert shown[next(k for k in shown if k.startswith("Premium lock ladder"))] == "6.5:0, 10:6.5"
+    assert shown["Entries from (blank = market open)"] == "–"

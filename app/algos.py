@@ -53,6 +53,7 @@ SCALPER_PARAMS = [
     ("Risk", "capital", "Capital for premium (₹)", "number", 30000.0, {"min": 1000}),
     ("Risk", "daily_loss", "Daily max loss incl. charges (₹)", "number", 1000.0, {"min": 1}),
     ("Risk", "max_trades", "Max trades per day", "int", 3, {"min": 1, "max": 50}),
+    ("Risk", "max_losses", "Stop for the day after this many losing trades (0 = off)", "int", 0, {"min": 0, "max": 50}),
     ("Risk", "trade_risk", "Risk per trade (₹, blank = daily loss ÷ trades)", "optional_number", None, {"min": 1}),
     ("Risk", "reward_ratio", "Reward ÷ risk", "number", 1.5, {"min": 0.1, "max": 20}),
     ("Risk", "min_trade_risk", "No new trade if the risk left is below (₹)", "number", 200.0, {"min": 0}),
@@ -76,9 +77,12 @@ SCALPER_PARAMS = [
     ("Trade", "entry_offset", "Entry limit above the ask (₹)", "number", 0.2, {"min": 0}),
     ("Trade", "max_hold_sec", "Max holding time (seconds)", "int", 180, {"min": 5, "max": 86400}),
     ("Trade", "cooldown_sec", "Wait after an exit (seconds)", "int", 300, {"min": 0, "max": 86400}),
+    ("Trade", "lock_ladder", "Premium lock ladder: option points reach:lock, comma separated (6.5:0, 10:6.5 = at +6.5 lock the entry, at +10 lock +6.5; blank = off)", "ladder", [], {}),
+    ("Trade", "target_off", "No fixed target: run until the stop, a ladder lock, the holding time or square-off", "bool", False, {}),
     ("Session", "entry_start", "Entries from", "time", "09:36", {}),
     ("Session", "entry_end", "Entries until", "time", "15:00", {}),
     ("Session", "square_off", "Square off at", "time", "15:10", {}),
+    ("Session", "no_backfill", "Start fresh: use no candles from before the test started", "bool", False, {}),
     ("Expiry", "expiry_rule", "Option expiry", "choice", "nearest", {"choices": EXPIRY_RULES}),
     ("Expiry", "trade_on_expiry_day", "Trade on expiry day", "bool", False, {}),
     ("Expiry", "event_days", "No-trade dates (YYYY-MM-DD, comma separated)", "dates", [], {}),
@@ -134,6 +138,7 @@ ORB_PARAMS = [
     ("Risk", "capital", "Capital (₹)", "number", 50000.0, {"min": 1000}),
     ("Risk", "daily_loss", "Daily max loss incl. charges (₹)", "number", 3000.0, {"min": 1}),
     ("Risk", "max_trades", "Max trades per day", "int", 2, {"min": 1, "max": 20}),
+    ("Risk", "max_losses", "Stop for the day after this many losing trades (0 = off)", "int", 0, {"min": 0, "max": 50}),
     ("Risk", "one_per_side", "One trade per side per day", "bool", True, {}),
     ("Session", "entry_start", "Entries from (blank = when the range ends)", "optional_time", None, {}),
     ("Session", "entry_end", "Entries until", "time", "14:30", {}),
@@ -177,13 +182,17 @@ MOTHER_PARAMS = [
     ("Exit", "profit_lock_at", "Profit lock: starts once the open profit reaches (₹ after all charges, 0 = off)", "number", 0.0, {"min": 0}),
     ("Exit", "profit_lock_keep", "Profit lock: then sell if it falls back to (₹ after all charges, 0 = breakeven)", "number", 0.0, {"min": 0}),
     ("Exit", "max_hold_min", "Max holding (minutes, 0 = off)", "int", 0, {"min": 0, "max": 900}),
+    ("Exit", "lock_ladder", "Premium lock ladder: option points reach:lock, comma separated (6.5:0, 10:6.5 = at +6.5 lock the entry, at +10 lock +6.5; blank = off)", "ladder", [], {}),
+    ("Exit", "target_off", "No fixed target: run until the stop, a ladder lock or square-off", "bool", False, {}),
     ("Risk", "capital", "Capital (₹)", "number", 50000.0, {"min": 1000}),
     ("Risk", "daily_loss", "Daily max loss incl. charges (₹)", "number", 5000.0, {"min": 1}),
     ("Risk", "max_trades", "Max trades per day", "int", 2, {"min": 1, "max": 50}),
+    ("Risk", "max_losses", "Stop for the day after this many losing trades (0 = off)", "int", 0, {"min": 0, "max": 50}),
     ("Risk", "max_open", "Positions open at once (a further one needs the capital left for its premium)", "int", 1, {"min": 1, "max": 10}),
     ("Session", "entry_start", "Entries from (blank = market open)", "optional_time", None, {}),
     ("Session", "entry_end", "Entries until", "time", "14:59", {}),
     ("Session", "square_off", "Square off at", "time", "15:15", {}),
+    ("Session", "no_backfill", "Start fresh: use no candles from before the test started", "bool", False, {}),
     ("Expiry", "expiry_rule", "Option expiry", "choice", "nearest_roll", {"choices": EXPIRY_RULES}),
     ("Expiry", "trade_on_expiry_day", "Trade on expiry day", "bool", True, {}),
     ("Expiry", "event_days", "No-trade dates (YYYY-MM-DD, comma separated)", "dates", [], {}),
@@ -191,6 +200,18 @@ MOTHER_PARAMS = [
     ("Guards", "stale_quote_sec", "No entry if a quote is older than (seconds)", "number", 3.0, {"min": 0.1}),
     ("Guards", "feed_lost_sec", "Feed stopped: check the missed minutes after no tick for (seconds)", "number", 10.0, {"min": 1}),
 ] + CHARGES
+
+_RSS_SIGNAL = [
+    ("Signal", "reference", "Candles from", "choice", "spot", {"choices": [["spot", "Spot (the option's underlying)"], ["future", "Current-month future"]]}),
+    ("Signal", "candle_min", "Candle (minutes)", "int", 5, {"min": 1, "max": 60}),
+    ("Signal", "min_inside", "Minimum inside candles (the box)", "int", 3, {"min": 1, "max": 20}),
+    ("Signal", "body_only", "Use the candle body only (off = high and low wicks)", "bool", True, {}),
+    ("Signal", "wait_candles", "After the box, wait for the breakout up to (candles); then the mother is left", "int", 3, {"min": 1, "max": 20}),
+    ("Signal", "entry_valid", "Entry only in the next (candles)", "int", 1, {"min": 1, "max": 3}),
+    ("Signal", "sides", "Trades", "choice", "both", {"choices": [["both", "Calls and puts"], ["CE", "Calls only"], ["PE", "Puts only"]]}),
+]
+RSS_PARAMS = _RSS_SIGNAL + [row for row in MOTHER_PARAMS if row[0] != "Signal" and row[1] not in ("same_colour", "stop_basis")]
+MOTHER_FAMILY = ("mother", "rss")          # algos that find setups on finished candles and enter on the break of a level
 
 ALGOS = {
     "scalper": {"label": "Option buying scalper", "params": SCALPER_PARAMS,
@@ -205,6 +226,10 @@ ALGOS = {
                "about": "Two or more five-minute candles close inside a mother candle, then one closes outside on the 3rd or 4th candle. "
                         "The break of that candle's high in the next candle buys a call, the break of its low buys a put. The stop is the "
                         "other end of the breakout candle, the target a multiple of that risk."},
+    "rss": {"label": "RSS inside candle zone", "params": RSS_PARAMS,
+            "about": "The Multi Inside Candle Zone: at least 3 candles whose bodies stay inside the body of a mother candle make a box. "
+                     "Within 3 candles of the box, a candle whose body closes above it buys a call, below it a put. The stop is the "
+                     "other side of the box, the target a multiple of that risk. No breakout in time: the mother is left."},
 }
 # Defaults that differ by segment: MCX trades until late evening and has its own charges; BSE options have lower exchange charges.
 SEGMENT_DEFAULTS = {
@@ -215,10 +240,12 @@ SEGMENT_DEFAULTS = {
                           "stale_quote_sec": 30.0, "feed_lost_sec": 60.0}},
     "BSE_FO": {"scalper": {"exchange_pct": 0.0325}, "orb": {"exchange_pct": 0.0325}, "mother": {"exchange_pct": 0.0325}},
 }
+for _segment in SEGMENT_DEFAULTS.values():
+    _segment["rss"] = dict(_segment["mother"])
 
 
 # Settings that can change while a test runs: exits and risk limits. Signal and range rules stay fixed for the day.
-EDITABLE = {"profit_book", "profit_lock_at", "profit_lock_keep", "loss_cap", "daily_loss", "max_trades", "max_open", "target_r", "trail_breakeven_r", "premium_stop_pct", "entry_end", "square_off",
+EDITABLE = {"max_losses", "profit_book", "profit_lock_at", "profit_lock_keep", "loss_cap", "daily_loss", "max_trades", "max_open", "target_r", "trail_breakeven_r", "premium_stop_pct", "entry_end", "square_off",
             "max_hold_min", "max_hold_sec", "reward_ratio", "trade_risk", "cooldown_sec"}
 
 
@@ -291,6 +318,9 @@ def validate(algo: str, values: Dict[str, Any], segment: str) -> Dict[str, Any]:
                 out.add(int(number))
             clean[key] = sorted(out)
             continue
+        if kind == "ladder":
+            clean[key] = _ladder(raw, label)
+            continue
         if kind == "dates":
             items = raw if isinstance(raw, list) else [x.strip() for x in str(raw or "").replace(";", ",").split(",") if x.strip()]
             for item in items:
@@ -346,6 +376,40 @@ def validate(algo: str, values: Dict[str, Any], segment: str) -> Dict[str, Any]:
         if p["profit_lock_at"] and p.get("exit_mode") == "rupees":
             raise SpecError("The profit lock works with stop and target on the underlying, not with fixed rupees per trade")
     return clean
+
+
+def _ladder(raw: Any, label: str) -> List[List[float]]:
+    """'6.5:0, 10:6.5' -> [[6.5, 0.0], [10.0, 6.5]]: option points above the entry that arm a step, and the points it then keeps."""
+    items = raw if isinstance(raw, list) else [x.strip() for x in str(raw or "").replace(";", ",").split(",") if x.strip()]
+    steps = []
+    for item in items:
+        pair = item if isinstance(item, (list, tuple)) else str(item).split(":")
+        try:
+            reach, keep = (float(x) for x in pair)
+        except (TypeError, ValueError):
+            raise SpecError(f"{label}: write each step as reach:lock, like 6.5:0") from None
+        if not (math.isfinite(reach) and math.isfinite(keep) and reach > 0 and 0 <= keep < reach):
+            raise SpecError(f"{label}: in {reach:g}:{keep:g} the lock must be from 0 up to below the reach")
+        steps.append([reach, keep])
+    steps.sort()
+    for (r1, k1), (r2, k2) in zip(steps, steps[1:]):
+        if r2 == r1 or k2 < k1:
+            raise SpecError(f"{label}: each step must reach further and lock at least as much as the one before")
+    return steps
+
+
+def apply_ladder(plan: Dict[str, Any], fill: float, p: Dict[str, Any]) -> Dict[str, Any]:
+    """Add the premium lock ladder to an exit plan and take off the fixed target when the model asks for that."""
+    plan["ladder"] = [[round(fill + r, 2), round(fill + k, 2), r, k] for r, k in (p.get("lock_ladder") or [])]
+    plan["ladder_lock"], plan["ladder_min"] = None, ""
+    if p.get("target_off"):
+        plan["target" if plan["mode"] == "premium" else "target_ref"] = None
+    return plan
+
+
+def ladder_text(p: Dict[str, Any]) -> List[str]:
+    steps = [f"+{r:g} lock {'entry' if k == 0 else f'+{k:g}'}" for r, k in (p.get("lock_ladder") or [])]
+    return ([f"premium lock ladder {', '.join(steps)}"] if steps else [])
 
 
 def build_plan(algo: str, segment: str, underlying: str, values: Dict[str, Any], broker: str, name: str = "") -> Dict[str, Any]:
@@ -599,7 +663,7 @@ class AlgoSession:
         return {"day": day, "machine": "IDLE", "trades": 0, "halted": "", "cooldown_until": None, "levels": {"CE": None, "PE": None},
                 "candles": [], "forming": None, "last_volume": None, "carry_v": 0.0, "pv": 0.0, "vol": 0.0, "ref": None, "spot": None,
                 "expiry": "", "keys": {}, "signal": None, "scan": None, "oi_open": {}, "ind": {}, "sides_traded": [], "orb": self._new_orb() if self.algo == "orb" else None,
-                "mother": {"setups": [], "last_bar": None, "prior": None, "prior_try": None} if self.algo == "mother" else None}
+                "mother": {"setups": [], "last_bar": None, "prior": None, "prior_try": None} if self.algo in MOTHER_FAMILY else None}
 
     def _new_orb(self) -> Dict[str, Any]:
         start = self.p["range_start"] or session_start(self.segment)
@@ -651,12 +715,12 @@ class AlgoSession:
             seen = max([str(state.get("last_tick") or "")] + [position["fill_ts"] for position in state["open"]])
             self._gap_open(moment, (a.get("gap") or {}).get("from") or seen, "The app was closed with a position open")
         self._since(moment)
-        if self.algo == "mother":
+        if self.algo in MOTHER_FAMILY:
             for s in a["mother"]["setups"]:
                 s["armed"] = False                   # a restart: the break may have come and gone while the app was closed
             self._mother_history(moment)
         self._backfill(moment, broker)
-        if self.algo == "mother" and broker is not None and hasattr(broker, "intraday_candles") and _hhmm(moment) > session_start(self.segment):
+        if self.algo in MOTHER_FAMILY and broker is not None and hasattr(broker, "intraday_candles") and _hhmm(moment) > session_start(self.segment):
             # the broker gives the last finished minute some seconds late, and this minute was seen only in part: load both again soon
             self._repair = {"at": moment.replace(second=0, microsecond=0) + timedelta(seconds=75), "minute": _hhmm(moment), "left": 2}
         price = a.get("ref") if a.get("spot") is None else a["spot"]
@@ -692,8 +756,17 @@ class AlgoSession:
             self.log(moment, "backfill", f"Today's earlier one-minute candles could not be loaded from {label_of} ({exc}). Candles start from the first live tick.")
             return
         end = session_end(self.segment, day)
+        if self.p.get("no_backfill"):
+            since = self._since(moment)
+            first = since[11:16] if since[:10] == day else "99:99"
+            start = max(start, first)                               # a fresh start: nothing from before the test began today
+            if start >= label:
+                if not a.get("fresh_logged"):
+                    a["fresh_logged"] = True
+                    self.log(moment, "backfill", f"Started fresh at {label}: no candles from before the start are used")
+                return
         fetched = [{**c, "v": volume.get(c["t"], 0.0) if volume else c["v"]} for c in candles if start <= c["t"] < label and c["t"] <= end]
-        if self.algo == "mother":                              # the minute in progress keeps the high and low it made before the start
+        if self.algo in MOTHER_FAMILY:                              # the minute in progress keeps the high and low it made before the start
             now = next((c for c in candles if c["t"] == label and c["t"] <= end), None)
             if now:
                 old = a["forming"] if a["forming"] and a["forming"]["t"] == label else now
@@ -715,7 +788,7 @@ class AlgoSession:
                  + (" (volume from the future)" if volume else ""))
         if self.algo == "scalper":
             self._scalper_indicators()
-        elif self.algo == "mother":
+        elif self.algo in MOTHER_FAMILY:
             self._mother_replay(moment)
         elif not a["orb"]["ready"]:
             self._orb_replay(moment)
@@ -798,7 +871,7 @@ class AlgoSession:
             a["ref"] = price
             when = self._candle_at(moment, traded)
             self._candle_tick(moment, price, when)    # a new minute closes the last candle before this tick's volume is counted
-            if self.algo == "mother":
+            if self.algo in MOTHER_FAMILY:
                 self._mother_bars(when)
             if a["spot"] is None:
                 self._recenter(price, moment)
@@ -830,7 +903,7 @@ class AlgoSession:
         self._manage(moment, key)
         if key == keys.get("ref") and self.algo == "scalper":
             self._scalper_signal(moment, price)
-        if key == keys.get("ref") and self.algo == "mother":
+        if key == keys.get("ref") and self.algo in MOTHER_FAMILY:
             self._mother_tick(moment, price, feed_before)
 
     def _volume(self, moment: datetime, price: float) -> None:
@@ -957,6 +1030,9 @@ class AlgoSession:
         if a["trades"] >= p["max_trades"]:
             self._halt(moment, f"{a['trades']} trades done today")
             return False, a["halted"]
+        if p.get("max_losses") and self._losses_today(moment) >= p["max_losses"]:
+            self._halt(moment, f"{self._losses_today(moment)} losing trades today")
+            return False, a["halted"]
         if self._day_pnl() <= -p["daily_loss"]:
             self._halt(moment, "Daily loss limit reached")
             return False, a["halted"]
@@ -964,6 +1040,11 @@ class AlgoSession:
             self._halt(moment, f"Risk left {self._trade_risk():,.0f} is below {p['min_trade_risk']:,.0f}")
             return False, a["halted"]
         return True, ""
+
+    def _losses_today(self, moment: datetime) -> int:
+        """Trades closed today with a loss after charges."""
+        day = moment.date().isoformat()
+        return sum(1 for t in self.state["closed"] if str(t.get("exit_ts", ""))[:10] == day and (t.get("net_pnl") or 0.0) < 0)
 
     def _halt(self, moment: datetime, reason: str) -> None:
         a = self.a
@@ -1041,6 +1122,7 @@ class AlgoSession:
         plan = {"mode": "premium", "stop": round(fill - chosen["stop_points"], 2), "target": round(fill + chosen["target_points"], 2),
                 "deadline": (moment + timedelta(seconds=int(p["max_hold_sec"]))).isoformat(timespec="seconds"), "risk": _r(scan["risk"]),
                 "limit": round(fill + p["entry_offset"], 2)}
+        apply_ladder(plan, fill, p)
         self._enter(moment, side, row, int(chosen["lots"]), fill, plan, {"signal": signal, "scan": scan})
         scan["result"] = f"Bought {row['label']} at {fill:.2f}"
 
@@ -1482,7 +1564,11 @@ class AlgoSession:
         return mother_rules.bars_of(self.a["candles"], int(self.p["candle_min"]), mother_rules.minute_of(session_start(self.segment)), now)
 
     def _mother_find(self, bars: List[dict], at: int) -> Optional[Dict[str, Any]]:
-        return mother_rules.find_setup(bars, at, self.p, (self.a["mother"]["prior"] or {}).get("ranges", []))
+        finder = mother_rules.find_zone_setup if self.algo == "rss" else mother_rules.find_setup
+        return finder(bars, at, self.p, (self.a["mother"]["prior"] or {}).get("ranges", []))
+
+    def _setup_kind(self) -> str:
+        return "inside candle zone breakout" if self.algo == "rss" else "mother candle breakout"
 
     def _mother_bars(self, moment: datetime) -> None:
         """Runs when a candle finishes: drops setups whose entry candle is over, looks for a setup on the finished candle and
@@ -1690,7 +1776,7 @@ class AlgoSession:
         plan["dir"] = d
         s.update(status="traded", why="")
         detail = {k: s[k] for k in ("t", "mother_t", "mother_high", "mother_low", "level", "stop", "number", "span_pct", "atr_x", "checks")}
-        setup = {"kind": "mother candle breakout", "side": side, "level": _r(s["level"]), "candle": s["t"], "mother": s["mother_t"],
+        setup = {"kind": self._setup_kind(), "side": side, "level": _r(s["level"]), "candle": s["t"], "mother": s["mother_t"],
                  "stop_ref": _r(s["stop"]), "target_ref": _r(target), "risk_points": _r(risk), "ref": _r(ref), "late": t}
         stamp = when.replace(second=0) if gapped else when
         self._enter(stamp, side, row, int(p["lots"]), fill, plan, {"setup": setup, "mother": detail},
@@ -1706,11 +1792,11 @@ class AlgoSession:
         cap = loss_cap_points(price, qty, p) if p["loss_cap"] else None
         book = profit_points(price, qty, p["profit_book"], p)
         arm_price, lock_price = profit_lock_prices(price, qty, p)
-        return {"mode": "underlying", "dir": d, "entry_ref": _r(ref), "stop_ref": _r(stop), "target_ref": _r(target), "risk_points": _r(risk),
+        return apply_ladder({"mode": "underlying", "dir": d, "entry_ref": _r(ref), "stop_ref": _r(stop), "target_ref": _r(target), "risk_points": _r(risk),
                 "trail_at": _r(risk * p["trail_breakeven_r"]) if p["trail_breakeven_r"] else None, "trailed": False,
                 "premium_stop": round(price * (1 - p["premium_stop_pct"] / 100), 2) if p["premium_stop_pct"] else None, "deadline": deadline,
                 "loss_cap_price": round(price - cap, 2) if cap else None, "profit_price": round(price + book, 2) if book else None,
-                "lock_arm_price": arm_price, "lock_price": lock_price, "locked": False, "ema_exit": int(p["ema_exit"]) or None}
+                "lock_arm_price": arm_price, "lock_price": lock_price, "locked": False, "ema_exit": int(p["ema_exit"]) or None}, price, p)
 
     def _mother_tick(self, moment: datetime, price: float, feed_before: Optional[datetime]) -> None:
         before, self._ref_at = self._ref_at, moment
@@ -1775,7 +1861,7 @@ class AlgoSession:
                                "delta": _r(implied_delta(forward, row["strike"], years, (bid + ask) / 2, side), 3), "bid": bid, "ask": ask}
         target = ref + d * p["target_r"] * risk
         chain["checks"] = quotes + rules
-        chain["setup"] = {"kind": "mother candle breakout", "side": side, "level": _r(s["level"]), "candle": s["t"], "mother": s["mother_t"],
+        chain["setup"] = {"kind": self._setup_kind(), "side": side, "level": _r(s["level"]), "candle": s["t"], "mother": s["mother_t"],
                           "stop_ref": _r(s["stop"]), "target_ref": _r(target), "risk_points": _r(risk), "ref": _r(ref)}
         a["scan"] = chain
         bad_quotes = [c["name"] for c in quotes if c["ok"] is False]
@@ -1819,9 +1905,11 @@ class AlgoSession:
         a["trades"] += 1
         a["machine"] = "OPEN"
         if plan["mode"] == "premium":
-            detail = f"stop {plan['stop']:.2f}, target {plan['target']:.2f}" + (f", exit by {plan['deadline'][11:19]}" if plan.get("deadline") else "")
+            detail = f"stop {plan['stop']:.2f}, " + (f"target {plan['target']:.2f}" if plan.get("target") is not None else "no fixed target") + (f", exit by {plan['deadline'][11:19]}" if plan.get("deadline") else "")
         else:
-            detail = f"stop {self.plan['underlying']} {plan['stop_ref']:.2f}, target {plan['target_ref']:.2f}" + (f", premium stop {plan['premium_stop']:.2f}" if plan["premium_stop"] else "")
+            detail = f"stop {self.plan['underlying']} {plan['stop_ref']:.2f}, " + (f"target {plan['target_ref']:.2f}" if plan.get("target_ref") is not None else "no fixed target") + (f", premium stop {plan['premium_stop']:.2f}" if plan["premium_stop"] else "")
+        if plan.get("ladder"):
+            detail += ", lock ladder " + ", ".join(f"{arm:.2f} (+{r:g}) locks {lock:.2f}" for arm, lock, r, _ in plan["ladder"])
         self.log(moment, "entry", f"Paper entry: BUY {lots} lot {row['label']} ({qty:g} qty) @ {fill:.2f}, {detail}" + (f" ({note})" if note else ""))
         self.resubscribe = self._keys(a["spot"] or a["ref"])
 
@@ -1885,7 +1973,7 @@ class AlgoSession:
         elif plan["mode"] == "premium" and key == leg["key"]:
             if leg["last"] <= plan["stop"]:
                 reason = "stop"
-            elif leg["last"] >= plan["target"]:
+            elif plan.get("target") is not None and leg["last"] >= plan["target"]:
                 reason = "target"
         if plan["mode"] == "underlying" and reason is None:
             d = plan["dir"]
@@ -1896,7 +1984,7 @@ class AlgoSession:
                     self.log(moment, "trail", f"{position['side']}: stop moved to entry {plan['entry_ref']:.2f}")
                 if (ref - plan["stop_ref"]) * d <= 0:
                     reason = "stop"
-                elif (ref - plan["target_ref"]) * d >= 0:
+                elif plan.get("target_ref") is not None and (ref - plan["target_ref"]) * d >= 0:
                     reason = "target"
             if reason is None and key == leg["key"] and plan["premium_stop"] and leg["last"] <= plan["premium_stop"]:
                 reason = "premium_stop"
@@ -1913,8 +2001,22 @@ class AlgoSession:
                 bid = self._quote(key)["bid"]
                 if (bid if bid else leg["last"]) >= plan["profit_price"]:
                     reason = "profit_book"            # the bid it sells at nets the rupee profit after charges
+        if reason is None and key == leg["key"] and plan.get("ladder"):
+            reason = self._ladder_tick(moment, position, self._quote(key)["bid"] or leg["last"])
         if reason:
             self._exit(moment, position, reason)
+
+    def _ladder_tick(self, moment: datetime, position: dict, bid: float) -> Optional[str]:
+        """Each step whose reach the option's bid has touched raises the lock; a bid back at the lock sells."""
+        plan = position["exit_plan"]
+        for arm, lock, reach, keep in plan["ladder"]:
+            if bid >= arm and (plan["ladder_lock"] is None or lock > plan["ladder_lock"]):
+                plan["ladder_lock"], plan["ladder_min"] = lock, _hhmm(moment)
+                self.log(moment, "lock", f"{position['side']}: option reached {arm:.2f} (+{reach:g}); sells if it falls back to {lock:.2f} ("
+                         + ("the entry" if keep == 0 else f"+{keep:g}") + ")")
+        if plan["ladder_lock"] is not None and bid <= plan["ladder_lock"]:
+            return "ladder_lock"
+        return None
 
     def advance(self, moment: datetime) -> None:
         a, p = self.a, self.p
@@ -1929,10 +2031,10 @@ class AlgoSession:
             self._gap_check(moment)
         elif a.get("gap"):
             a["gap"] = None
-        if self.algo == "mother":
+        if self.algo in MOTHER_FAMILY:
             self._mother_history(moment)
         self._load_missed(moment)
-        if self.algo == "mother":
+        if self.algo in MOTHER_FAMILY:
             self._mother_bars(finished)
         if self.algo == "orb" and not a["orb"]["ready"] and _hhmm(finished) >= a["orb"]["end"] and segment_open(self.segment, moment):
             self._orb_finish(moment)
@@ -2090,8 +2192,11 @@ class AlgoSession:
                 return sell("stop", min(plan["stop"], opens), "59")
             if floored:
                 return sell(why, min(floor, opens), "59")
-            if high is not None and high >= plan["target"]:
+            if plan.get("ladder_lock") is not None and t > plan.get("ladder_min", "") and low is not None and low - half <= plan["ladder_lock"]:
+                return sell("ladder_lock", min(plan["ladder_lock"] + half, opens), "59")
+            if plan.get("target") is not None and high is not None and high >= plan["target"]:
                 return sell("target", max(plan["target"], opens), "59")
+            self._ladder_candle(position, t, high, half)
             return
         d, moved = plan["dir"], plan.get("trail_min") or ""
         far, near = (c["h"], c["l"]) if d > 0 else (c["l"], c["h"])
@@ -2105,14 +2210,26 @@ class AlgoSession:
             return sell(why, min(floor, opens), "59")
         if plan.get("profit_price") and high is not None and high - half >= plan["profit_price"]:
             return sell("profit_book", max(plan["profit_price"] + half, opens), "59")
-        if (far - plan["target_ref"]) * d >= 0:
+        if plan.get("ladder_lock") is not None and t > plan.get("ladder_min", "") and low is not None and low - half <= plan["ladder_lock"]:
+            return sell("ladder_lock", min(plan["ladder_lock"] + half, opens), "59")
+        if plan.get("target_ref") is not None and (far - plan["target_ref"]) * d >= 0:
             return sell("target", close, "59")
+        self._ladder_candle(position, t, high, half)
         if plan["trail_at"] and not plan["trailed"] and (far - plan["entry_ref"]) * d >= plan["trail_at"]:
             plan.update(stop_before=plan["stop_ref"], stop_ref=plan["entry_ref"], trailed=True, trail_min=t)
             self.log(moment, "trail", f"{position['side']}: stop moved to entry {plan['entry_ref']:.2f} (reached at {t}, while no ticks came)")
         if plan.get("lock_arm_price") and not plan.get("locked") and high is not None and high - half >= plan["lock_arm_price"]:
             plan.update(locked=True, lock_min=t)
             self.log(moment, "lock", f"{position['side']}: profit reached ₹{p['profit_lock_at']:g} at {t}, while no ticks came")
+
+    def _ladder_candle(self, position: dict, t: str, high: Optional[float], half: float) -> None:
+        """A feed gap: steps whose reach the option's candle high touched raise the lock from that minute."""
+        plan = position["exit_plan"]
+        if not plan.get("ladder") or high is None:
+            return
+        for arm, lock, reach, _ in plan["ladder"]:
+            if high - half >= arm and (plan["ladder_lock"] is None or lock > plan["ladder_lock"]):
+                plan["ladder_lock"], plan["ladder_min"] = lock, t
 
     def unrealized(self) -> float:
         return float(sum((l["last"] - l["entry"]) * l["qty"] for p in self.state["open"] for l in p["legs"] if "exit" not in l))
@@ -2166,6 +2283,10 @@ class AlgoSession:
         changed = ", ".join(f"{k} {before[k]} → {self.p[k]}" for k in changes if before[k] != self.p[k])
         if changed:
             self.log(moment, "settings", f"Settings changed: {changed}")
+        if "max_losses" in changes and self.a.get("halted", "").endswith("losing trades today") and (not self.p["max_losses"] or self._losses_today(moment) < self.p["max_losses"]):
+            self.a["halted"], self.a["machine"] = "", "IDLE"         # a higher limit of losing trades lets the day trade again
+        if "max_trades" in changes and self.a.get("halted", "").endswith("trades done today") and self.a.get("trades", 0) < self.p["max_trades"]:
+            self.a["halted"], self.a["machine"] = "", "IDLE"
         if "daily_loss" in changes and self.a.get("halted", "").startswith("Daily loss") and self._day_pnl() > -self.p["daily_loss"]:
             self.a["halted"], self.a["machine"] = "", "IDLE"         # a higher limit lets a halted day trade again
         self.dirty = True
@@ -2248,6 +2369,27 @@ class AlgoSession:
                             f"{int(p['itm_strikes'])} strike(s) in the money, spread ≤ {p['max_spread_pct']:g}% of premium")}
 
 
+def settings_rows(algo: str, p: Dict[str, Any]) -> List[List[str]]:
+    """Every setting of the model as [group, label, value] for the page, in the order of the settings form."""
+    out = []
+    for group, key, label, kind, default, _ in ALGOS[algo]["params"]:
+        v = p.get(key, default)
+        if kind == "bool":
+            text = "Yes" if v else "No"
+        elif v is None or v == "" or v == []:
+            text = "–"
+        elif kind == "ladder":
+            text = ", ".join(f"{r:g}:{k:g}" for r, k in v)
+        elif isinstance(v, list):
+            text = ", ".join(str(x) for x in v)
+        elif isinstance(v, float):
+            text = f"{v:g}"
+        else:
+            text = str(v)
+        out.append([group, label, text])
+    return out
+
+
 def view(plan: dict, state: Dict[str, Any]) -> Dict[str, Any]:
     """What the page shows about an algo test: its state machine, today's counts and limits, the indicators, the opening
     range and the last scan of the option chain."""
@@ -2257,7 +2399,8 @@ def view(plan: dict, state: Dict[str, Any]) -> Dict[str, Any]:
            "daily_loss": p["daily_loss"], "realized_today": round(state.get("realized_today", 0.0), 2), "expiry": a.get("expiry", ""), "dte": a.get("dte"),
            "ref": a.get("ref"), "spot": a.get("spot"), "cooldown_until": a.get("cooldown_until"), "ind": a.get("ind", {}), "signal": a.get("signal"),
            "scan": a.get("scan"), "candles": len(a.get("candles", [])), "keys": a.get("keys", {}), "backfill": a.get("backfill"),
-           "params": {k: p.get(k) for k in ("entry_start", "entry_end", "square_off", "capital", "profit_book", "profit_lock_at", "profit_lock_keep", "loss_cap", "daily_loss", "max_trades", "max_open")}}
+           "params": {k: p.get(k) for k in ("entry_start", "entry_end", "square_off", "capital", "profit_book", "profit_lock_at", "profit_lock_keep", "loss_cap", "daily_loss", "max_trades", "max_open", "max_losses")},
+           "settings": settings_rows(plan["algo"], p)}
     if plan["algo"] == "scalper":
         per = p.get("trade_risk") or p["daily_loss"] / p["max_trades"]
         out["next_risk"] = round(min(per, p["daily_loss"] + state.get("realized_today", 0.0)), 2)
@@ -2267,9 +2410,29 @@ def view(plan: dict, state: Dict[str, Any]) -> Dict[str, Any]:
         out["orb"]["sides"] = {side: {k: s.get(k) for k in ("phase", "level", "break_at", "pivot", "trigger", "checks", "weak")} for side, s in orb["sides"].items()}
     mo = a.get("mother")
     if mo:
-        out["mother"] = {"setups": mo["setups"][-12:], "rules": mother_rules_text(p), "bars": mo.get("bars", 0), "last_bar": mo.get("last"),
-                         "average": mo.get("average"), "history": mo["prior"] is not None}
+        rss = plan["algo"] == "rss"
+        out["mother"] = {"setups": mo["setups"][-12:], "rules": rss_rules_text(p) if rss else mother_rules_text(p), "kind": plan["algo"],
+                         "bars": mo.get("bars", 0), "last_bar": mo.get("last"), "average": mo.get("average"), "history": mo["prior"] is not None}
     return out
+
+
+def rss_rules_text(p: Dict[str, Any]) -> str:
+    """The trade rules of an RSS inside candle zone test in one line."""
+    edges = "body" if p["body_only"] else "high and low"
+    parts = [f"{int(p['candle_min'])}-minute candles", f"box: {int(p['min_inside'])}+ inside candles by {edges}",
+             f"breakout {edges} closes out within {int(p['wait_candles'])} candles of the box, else the mother is left"]
+    if p["min_break_pct"]:
+        parts.append(f"breakout candle ≥ {p['min_break_pct']:g}% of price")
+    if p["min_break_atr"]:
+        parts.append(f"breakout candle ≥ {p['min_break_atr']:g}× average")
+    parts.append("stop at the other side of the box")
+    if p["trail_breakeven_r"]:
+        parts.append(f"stop moved to entry at 1:{p['trail_breakeven_r']:g}")
+    parts.append(("no fixed target" if p.get("target_off") else f"target 1:{p['target_r']:g}") + (f" or EMA {int(p['ema_exit'])} exit" if p["ema_exit"] else ""))
+    parts += ladder_text(p)
+    if int(p.get("max_open") or 1) > 1:
+        parts.append(f"up to {int(p['max_open'])} positions at once if capital covers them")
+    return ", ".join(parts)
 
 
 def mother_rules_text(p: Dict[str, Any]) -> str:
@@ -2287,7 +2450,8 @@ def mother_rules_text(p: Dict[str, Any]) -> str:
     parts.append("stop at the middle of the breakout candle" if p["stop_basis"] == "half" else "stop at the other end of the breakout candle")
     if p["trail_breakeven_r"]:
         parts.append(f"stop moved to entry at 1:{p['trail_breakeven_r']:g}")
-    parts.append(f"target 1:{p['target_r']:g}" + (f" or EMA {int(p['ema_exit'])} exit" if p["ema_exit"] else ""))
+    parts.append(("no fixed target" if p.get("target_off") else f"target 1:{p['target_r']:g}") + (f" or EMA {int(p['ema_exit'])} exit" if p["ema_exit"] else ""))
+    parts += ladder_text(p)
     if int(p.get("max_open") or 1) > 1:
         parts.append(f"up to {int(p['max_open'])} positions at once if capital covers them")
     return ", ".join(parts)
@@ -2310,7 +2474,7 @@ def live_status(plan: dict, state: Dict[str, Any]) -> Dict[str, Any]:
            "forming": a.get("forming"), "last_tick": state.get("last_tick")}
     for position in state.get("open", []):
         plan_ = position.get("exit_plan") or {}
-        out["exit_plan"] = {k: plan_.get(k) for k in ("mode", "stop", "target", "deadline", "stop_ref", "target_ref", "premium_stop", "trailed", "profit_price", "loss_cap_price", "lock_price", "locked")}
+        out["exit_plan"] = {k: plan_.get(k) for k in ("mode", "stop", "target", "deadline", "stop_ref", "target_ref", "premium_stop", "trailed", "profit_price", "loss_cap_price", "lock_price", "locked", "ladder", "ladder_lock")}
     return out
 
 

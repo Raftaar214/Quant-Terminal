@@ -534,9 +534,11 @@ def _underlying_exit(day, p, d, i, opt, entry, ref, stop_ref, target_ref, spread
 
 
 # ---------------------------------------------------------------------------------------------------------- mother candle
-def mother_day(day: Dict[str, Any], p: Dict[str, Any], spread: float, prior: Optional[Dict[str, Any]] = None, trade: bool = True):
+def mother_day(day: Dict[str, Any], p: Dict[str, Any], spread: float, prior: Optional[Dict[str, Any]] = None, trade: bool = True,
+               finder=mother.find_setup):
     """Mother candle breakout on one day: (trades, note, what the next day needs). `prior` is what the day before returned;
-    trade=False only carries the average candle and the EMA forward (a day the model does not trade)."""
+    trade=False only carries the average candle and the EMA forward (a day the model does not trade). finder: the setup
+    rule, mother.find_setup or mother.find_zone_setup (RSS)."""
     t, m, so, sh, sl, sc = day["t"], day["m"], day["so"], day["sh"], day["sl"], day["sc"]
     size, span = int(p["candle_min"]), int(p["ema_exit"]) or 20
     segment = day.get("segment", "NSE_FO")
@@ -555,7 +557,7 @@ def mother_day(day: Dict[str, Any], p: Dict[str, Any], spread: float, prior: Opt
     over = len(t)                                        # the minute the daily loss limit ends the day
     found = []
     for at in range(len(bars)):
-        s = mother.find_setup(bars, at, p, earlier)
+        s = finder(bars, at, p, earlier)
         if s is None:
             continue
         note["setups"] += 1
@@ -895,16 +897,17 @@ def run(algo: str, params: Dict[str, Any], history: History, start: str, end: st
     days = history.load(start, end, p["expiry_rule"], each)
     loaded = time.monotonic()
     trades, notes, prior = [], [], None
+    finder = mother.find_zone_setup if algo == "rss" else mother.find_setup
     for day in days:
         day["segment"] = history.segment
         why = skip_reason(day, p)
         if why:
             notes.append({"date": day["day"], "skip": why})
-            if algo == "mother":
-                _, _, prior = mother_day(day, p, spread, prior, trade=False)
+            if algo in ("mother", "rss"):
+                _, _, prior = mother_day(day, p, spread, prior, trade=False, finder=finder)
             continue
-        if algo == "mother":
-            made, note, prior = mother_day(day, p, spread, prior)
+        if algo in ("mother", "rss"):
+            made, note, prior = mother_day(day, p, spread, prior, finder=finder)
         else:
             made, note = (scalper_day(day, p, spread, history.segment) if algo == "scalper" else orb_day(day, p, spread))
         trades += made

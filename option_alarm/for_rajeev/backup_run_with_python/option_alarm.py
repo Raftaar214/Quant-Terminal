@@ -24,7 +24,7 @@ import tkinter.font as tkfont
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from alarm_core import LIMIT, hhmm  # noqa: E402
+from alarm_core import LIMIT, hhmm, ratio_text  # noqa: E402
 from engine import Engine, ReplayClient, Snapshot  # noqa: E402
 from store import Logs, NoLogs, Settings, home  # noqa: E402
 from upstox_client import IST, FeedError, TokenError, Upstox  # noqa: E402
@@ -36,6 +36,11 @@ FONT_SIZES = {"big": 64, "head": 14, "body": 11, "bold": 11, "small": 9, "banner
 BOLD = ("big", "head", "bold", "banner", "badge")
 MIN_SCALE = 0.2
 SMALL_SCALE = 0.55
+
+
+def rings_now(snap: Snapshot, seen: int) -> bool:
+    """A new 1.5 hit the window has not rung for yet: beeps in live, replay and test mode alike."""
+    return snap.alarm_seq > seen
 
 
 def ist_now() -> datetime:
@@ -88,15 +93,26 @@ class ReplayWorker(threading.Thread):
 
 
 class Sound:
-    def __init__(self):
+    def __init__(self, beep=None):
         self.stop = threading.Event()
         self.thread = None
+        self.beep = beep
 
     def start(self):
         self.stop_now()
         self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._play, args=(self.stop,), daemon=True)
+        self.thread = threading.Thread(target=self._play, args=(self.stop, self.beep), daemon=True)
         self.thread.start()
+
+    def test(self, seconds: float = 3):
+        """Test sound button: the alarm beeps for a few seconds, then stop. A real alarm already beeping is left alone."""
+        if self.playing():
+            return
+        self.start()
+        stop = self.stop
+        timer = threading.Timer(seconds, stop.set)
+        timer.daemon = True
+        timer.start()
 
     @staticmethod
     def _play(stop, beep=None):
@@ -163,6 +179,7 @@ class App:
         bar.pack(side="bottom", fill="x", padx=14, pady=10)
         tk.Button(bar, text="Token", command=self.token_dialog, font=F["small"]).pack(side="left")
         tk.Button(bar, text="Replay a day", command=self.replay_dialog, font=F["small"]).pack(side="left", padx=6)
+        tk.Button(bar, text="Test sound", command=self.sound.test, font=F["small"]).pack(side="left")
         self.back = tk.Button(bar, text="Back to live", command=self.stop_replay, font=F["small"])
         tk.Button(bar, text="Logs folder", command=lambda: os.startfile(self.logs.folder), font=F["small"]).pack(side="right")
         self.on_top = tk.BooleanVar(value=True)
@@ -328,9 +345,9 @@ class App:
         ratio, minute = (s.live_ratio, s.live_minute) if live and s.live_ratio is not None else (s.ratio, s.minute)
         if ratio is not None:
             color = RED if ratio >= LIMIT else AMBER if ratio >= 1.2 else GREEN
-            self.ratio.config(text=f"{ratio:.2f}", fg=color)
+            self.ratio.config(text=ratio_text(ratio), fg=color)
             if minute == s.live_minute:
-                closed = f"{hhmm(s.minute)} closed {s.ratio:.2f}" if s.ratio is not None else "updating"
+                closed = f"{hhmm(s.minute)} closed {ratio_text(s.ratio)}" if s.ratio is not None else "updating"
                 note = f"alarm ratio at {hhmm(minute)} LIVE, updating  ({closed}, alarm at {LIMIT:.2f})"
             else:
                 note = f"alarm ratio at {hhmm(minute)}  (alarm at {LIMIT:.2f})"
@@ -348,22 +365,21 @@ class App:
         f["ATM strike"].config(text=f"{strike:g}" if strike is not None else "--")
         f["Call"].config(text=f"{ce:.2f}" if ce is not None else "--")
         f["Put"].config(text=f"{pe:.2f}" if pe is not None else "--")
-        f["Highest ratio today"].config(text=f"{s.highest[1]:.2f} at {hhmm(s.highest[0])}" if s.highest else "--")
+        f["Highest ratio today"].config(text=f"{ratio_text(s.highest[1])} at {hhmm(s.highest[0])}" if s.highest else "--")
 
         self.banner_text.config(text=ALARM_TEXT if s.mode != "test" else "TEST MODE, NOT A REAL ALARM (not expiry day)")
         if s.hit is not None:
-            self.banner_hit.config(text=f"First reached {LIMIT:.1f} at {hhmm(s.hit.minute)} (ratio {s.hit.ratio:.2f})." + "\n" + "Stays on till the end of the day.")
+            self.banner_hit.config(text=f"First reached {LIMIT:.1f} at {hhmm(s.hit.minute)} (ratio {ratio_text(s.hit.ratio)})." + "\n" + "Stays on till the end of the day.")
             if not self.banner.winfo_ismapped():
                 self.banner.pack(fill="x", padx=14, pady=6, after=self.ratio_note)
         elif self.banner.winfo_ismapped():
             self.banner.pack_forget()
-        if s.alarm_seq > self.seen_seq[which]:
+        if rings_now(s, self.seen_seq[which]):
             self.seen_seq[which] = s.alarm_seq
-            if s.mode != "test":                         # test mode: no sound
-                self.sound.start()
-                self.root.deiconify()
-                self.root.lift()
-                self.root.attributes("-topmost", True)
+            self.sound.start()                           # test mode beeps too, so the sound can be checked
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
 
         if self.sound.playing():
             if not self.silence.winfo_ismapped():

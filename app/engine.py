@@ -866,7 +866,12 @@ def plan_symbol(spec: StrategySpec, symbol: str, manifest: dict, date_from: str,
         allowed &= np.isin(dte, spec.entry_dte)
     if spec.weekdays:
         allowed &= np.isin(weekday, spec.weekdays)
+    # Days to expiry are counted on days that have data. If the data has a gap and skips the expiry day itself, that count is
+    # wrong (the last day before the gap would look like expiry day), so such an expiry takes no entries.
+    known, last_day = set(calendar), calendar[-1]
     for day, expiry in zip(np.array(days)[allowed].tolist(), picked[allowed].astype(str).tolist()):
+        if expiry <= last_day and expiry not in known:
+            continue
         if day in has_bars[expiry]:
             plan.setdefault(expiry, []).append(day)
     return plan

@@ -46,3 +46,16 @@ def test_offsets_snap_to_listed_strikes_and_empty_chain_selects_nothing():
     assert pick(view([9.0, 9.0, 9.0, np.nan, 9.0]), "CE", StrikeRule("atm_offset", n=1)) == 4
     assert pick(view([np.nan] * 5), "CE", StrikeRule("atm_offset", n=0)) == -1
     assert pick(view([9.0] * 5, straddle=np.nan), "CE", StrikeRule("pct_straddle", pct=10.0)) == -1
+
+
+
+def test_delta_takes_the_nearest_strike_within_tolerance_either_side_like_the_backtester():
+    for match in ("nearest_ge", "closest"):
+        rule = StrikeRule("delta", delta=20.0, tolerance=5.0, match=match)
+        # 16.8 is 3.2 away, 27 is 7 away: 16.8 is taken, whatever `match` says
+        assert pick(view([9.0] * 5, [0.40, 0.33, 0.27, 0.168, 0.10]), "CE", rule) == 3
+        assert pick(view([9.0] * 5, [-0.10, -0.168, -0.27, -0.33, -0.40]), "PE", rule) == 1
+        # nearest is 6 away: skipped
+        assert pick(view([9.0] * 5, [0.40, 0.33, 0.26, 0.14, 0.10]), "CE", rule) == -1
+    tight = StrikeRule("delta", delta=20.0, tolerance=3.0)
+    assert pick(view([9.0] * 5, [0.40, 0.33, 0.27, 0.168, 0.10]), "CE", tight) == -1

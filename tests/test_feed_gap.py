@@ -280,3 +280,24 @@ def test_off_until_the_next_day_squares_off_at_that_days_time():
 def test_off_until_the_next_day_without_candles_closes_at_the_last_price():
     session = next_day(INSIDE, OPTION, error="busy")
     assert session.state["closed"][0]["exit_reason"] == "carried_over" and not session.state["open"]
+
+
+def test_lock_ladder_steps_reached_in_the_gap_and_the_fall_back_after_them():
+    run, broker, leg = opened(INSIDE, OPTION, target_off=True, lock_ladder="6.5:0, 10:6.5")
+    fill = leg["entry"]
+    run.quotes[leg["key"]].update(bid=fill, ask=fill)                           # no spread: the candle price is the sale price
+    broker.data[leg["key"]] = [flat("09:36", fill + 1), candle("09:37", fill + 2, fill + 11, fill + 2, fill + 9),
+                               candle("09:38", fill + 9, fill + 9, fill + 5, fill + 6), flat("09:39", fill + 6), flat("09:40", fill + 6)]
+    run.session.advance(at("09:40", 30))
+    trade = run.state["closed"][0]
+    assert trade["exit_reason"] == "ladder_lock" and trade["exit_ts"].endswith("T09:38:59")
+    assert trade["legs"][0]["exit"] == pytest.approx(fill + 6.5), "+10 was reached at 09:37, so the lock was +6.5 when it fell back at 09:38"
+
+
+def test_lock_ladder_armed_in_the_gap_minute_itself_does_not_sell_in_that_minute():
+    run, broker, leg = opened(INSIDE, OPTION, target_off=True, lock_ladder="6.5:0")
+    fill = leg["entry"]
+    run.quotes[leg["key"]].update(bid=fill, ask=fill)
+    broker.data[leg["key"]] = [flat("09:36", fill + 1), candle("09:37", fill, fill + 7, fill - 1, fill + 6)] + [flat(f"09:{m}", fill + 6) for m in (38, 39, 40)]
+    run.session.advance(at("09:40", 30))
+    assert run.state["open"] and run.state["open"][0]["exit_plan"]["ladder_lock"] == pytest.approx(fill), "which came first inside 09:37 is not known"

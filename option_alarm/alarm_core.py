@@ -31,6 +31,15 @@ def hhmm(minute: int) -> str:
     return f"{minute // 60:02d}:{minute % 60:02d}"
 
 
+def ratio_text(value: float, places: int = 2) -> str:
+    """The ratio written with normal rounding, except that a ratio under 1.5 never reads 1.50: 1.4951 is written 1.49,
+    because the alarm (value >= 1.5) does not sound for it."""
+    text = f"{value:.{places}f}"
+    if value < LIMIT and float(text) >= LIMIT:
+        text = f"{LIMIT - 10 ** -places:.{places}f}"
+    return text
+
+
 def pick_atm(ce: Dict[float, float], pe: Dict[float, float]) -> Optional[Tuple[float, float, float]]:
     """The strike where call and put are closest (both priced), as in the NIFTY_GIFT_SYNTH file. Ties: the lower strike."""
     both = sorted(s for s in ce if s in pe and ce[s] is not None and pe[s] is not None)
